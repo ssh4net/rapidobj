@@ -11,4 +11,4 @@ target_compile_features(func-tests PRIVATE cxx_std_17)
 
 target_compile_definitions(func-tests PUBLIC TEST_DATA_DIR=${TEST_DATA_DIR})
 
-target_link_libraries(func-tests PRIVATE doctest compare-test)
+target_link_libraries(func-tests PRIVATE doctest compare-test rapidobj::warnings)

@@ -6,4 +6,4 @@ target_sources(make-test PRIVATE "src/make-test.cpp")
 
 target_compile_features(make-test PRIVATE cxx_std_17)
 
-target_link_libraries(make-test PRIVATE cxxopts serializer tinyobjloader)
+target_link_libraries(make-test PRIVATE cxxopts serializer tinyobjloader rapidobj::warnings)

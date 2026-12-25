@@ -649,11 +649,8 @@ void Earcut<N>::earcutLinked(Node* ear, int pass) {
     Node* prev;
     Node* next;
 
-    int iterations = 0;
-
     // iterate through ears, slicing them one by one
     while (ear->prev != ear->next) {
-        iterations++;
         prev = ear->prev;
         next = ear->next;
 
@@ -1264,9 +1261,11 @@ std::vector<N> earcut(const Polygon& poly) {
 //    See the License for the specific language governing permissions and
 //
 
-#ifndef FASTFLOAT_FAST_FLOAT_H
-#define FASTFLOAT_FAST_FLOAT_H
+#ifndef RAPIDOBJ_FASTFLOAT_FAST_FLOAT_H
+#define RAPIDOBJ_FASTFLOAT_FAST_FLOAT_H
 
+namespace rapidobj {
+namespace detail {
 namespace fast_float {
 enum chars_format {
     scientific = 1<<0,
@@ -1323,11 +1322,15 @@ from_chars_result from_chars_advanced(const char *first, const char *last,
                                       T &value, parse_options options)  noexcept;
 
 }
-#endif // FASTFLOAT_FAST_FLOAT_H
+} // namespace detail
+} // namespace rapidobj
+#endif // RAPIDOBJ_FASTFLOAT_FAST_FLOAT_H
 
-#ifndef FASTFLOAT_FLOAT_COMMON_H
-#define FASTFLOAT_FLOAT_COMMON_H
+#ifndef RAPIDOBJ_FASTFLOAT_FLOAT_COMMON_H
+#define RAPIDOBJ_FASTFLOAT_FLOAT_COMMON_H
 
+#ifndef FASTFLOAT_64BIT
+#ifndef FASTFLOAT_32BIT
 #if (defined(__x86_64) || defined(__x86_64__) || defined(_M_X64)   \
        || defined(__amd64) || defined(__aarch64__) || defined(_M_ARM64) \
        || defined(__MINGW64__)                                          \
@@ -1352,15 +1355,20 @@ from_chars_result from_chars_advanced(const char *first, const char *last,
     #error Unknown platform (not 32-bit, not 64-bit?)
   #endif
 #endif
+#endif
+#endif
 
 #if ((defined(_WIN32) || defined(_WIN64)) && !defined(__clang__))
 #include <intrin.h>
 #endif
 
 #if defined(_MSC_VER) && !defined(__clang__)
+#ifndef FASTFLOAT_VISUAL_STUDIO
 #define FASTFLOAT_VISUAL_STUDIO 1
 #endif
+#endif
 
+#ifndef FASTFLOAT_IS_BIG_ENDIAN
 #if defined __BYTE_ORDER__ && defined __ORDER_BIG_ENDIAN__
 #define FASTFLOAT_IS_BIG_ENDIAN (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
 #elif defined _WIN32
@@ -1390,11 +1398,14 @@ from_chars_result from_chars_advanced(const char *first, const char *last,
 #define FASTFLOAT_IS_BIG_ENDIAN 1
 #endif
 #endif
+#endif
 
+#ifndef fastfloat_really_inline
 #ifdef FASTFLOAT_VISUAL_STUDIO
 #define fastfloat_really_inline __forceinline
 #else
 #define fastfloat_really_inline inline __attribute__((always_inline))
+#endif
 #endif
 
 #ifndef FASTFLOAT_ASSERT
@@ -1406,8 +1417,12 @@ from_chars_result from_chars_advanced(const char *first, const char *last,
 #endif
 
 // rust style `try!()` macro, or `?` operator
+#ifndef FASTFLOAT_TRY
 #define FASTFLOAT_TRY(x) { if (!(x)) return false; }
+#endif
 
+namespace rapidobj {
+namespace detail {
 namespace fast_float {
 
 // Compares two ASCII strings in a case insensitive manner.
@@ -1715,8 +1730,8 @@ fastfloat_really_inline void to_float(bool negative, adjusted_mantissa am, T &va
 
 #endif
 
-#ifndef FASTFLOAT_ASCII_NUMBER_H
-#define FASTFLOAT_ASCII_NUMBER_H
+#ifndef RAPIDOBJ_FASTFLOAT_ASCII_NUMBER_H
+#define RAPIDOBJ_FASTFLOAT_ASCII_NUMBER_H
 
 namespace fast_float {
 
@@ -1940,8 +1955,8 @@ parsed_number_string parse_number_string(const char *p, const char *pend, parse_
 
 #endif
 
-#ifndef FASTFLOAT_FAST_TABLE_H
-#define FASTFLOAT_FAST_TABLE_H
+#ifndef RAPIDOBJ_FASTFLOAT_FAST_TABLE_H
+#define RAPIDOBJ_FASTFLOAT_FAST_TABLE_H
 
 namespace fast_float {
 
@@ -2638,8 +2653,8 @@ using powers = powers_template<>;
 
 #endif
 
-#ifndef FASTFLOAT_DECIMAL_TO_BINARY_H
-#define FASTFLOAT_DECIMAL_TO_BINARY_H
+#ifndef RAPIDOBJ_FASTFLOAT_DECIMAL_TO_BINARY_H
+#define RAPIDOBJ_FASTFLOAT_DECIMAL_TO_BINARY_H
 
 namespace fast_float {
 
@@ -2824,8 +2839,8 @@ adjusted_mantissa compute_float(int64_t q, uint64_t w)  noexcept  {
 
 #endif
 
-#ifndef FASTFLOAT_BIGINT_H
-#define FASTFLOAT_BIGINT_H
+#ifndef RAPIDOBJ_FASTFLOAT_BIGINT_H
+#define RAPIDOBJ_FASTFLOAT_BIGINT_H
 
 namespace fast_float {
 
@@ -3408,8 +3423,8 @@ struct bigint {
 
 #endif
 
-#ifndef FASTFLOAT_ASCII_NUMBER_H
-#define FASTFLOAT_ASCII_NUMBER_H
+#ifndef RAPIDOBJ_FASTFLOAT_ASCII_NUMBER_H
+#define RAPIDOBJ_FASTFLOAT_ASCII_NUMBER_H
 
 namespace fast_float {
 
@@ -3633,8 +3648,8 @@ parsed_number_string parse_number_string(const char *p, const char *pend, parse_
 
 #endif
 
-#ifndef FASTFLOAT_DIGIT_COMPARISON_H
-#define FASTFLOAT_DIGIT_COMPARISON_H
+#ifndef RAPIDOBJ_FASTFLOAT_DIGIT_COMPARISON_H
+#define RAPIDOBJ_FASTFLOAT_DIGIT_COMPARISON_H
 
 namespace fast_float {
 
@@ -4032,8 +4047,8 @@ inline adjusted_mantissa digit_comp(parsed_number_string& num, adjusted_mantissa
 
 #endif
 
-#ifndef FASTFLOAT_PARSE_NUMBER_H
-#define FASTFLOAT_PARSE_NUMBER_H
+#ifndef RAPIDOBJ_FASTFLOAT_PARSE_NUMBER_H
+#define RAPIDOBJ_FASTFLOAT_PARSE_NUMBER_H
 
 namespace fast_float {
 
@@ -4136,6 +4151,8 @@ from_chars_result from_chars_advanced(const char *first, const char *last,
 } // namespace fast_float
 
 #endif
+} // namespace detail
+} // namespace rapidobj
 
 // clang-format on
 

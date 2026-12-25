@@ -96,4 +96,15 @@ FetchContent_MakeAvailable(xxhash)
 
 add_library(xxhash INTERFACE)
 
-target_include_directories(xxhash INTERFACE "${xxhash_SOURCE_DIR}")
+target_include_directories(xxhash SYSTEM INTERFACE "${xxhash_SOURCE_DIR}")
+
+foreach(_ext_target IN ITEMS cereal cxxopts doctest fast_obj tinyobjloader)
+    if(TARGET ${_ext_target})
+        get_target_property(_ext_inc ${_ext_target} INTERFACE_INCLUDE_DIRECTORIES)
+        if(_ext_inc)
+            set_target_properties(${_ext_target} PROPERTIES
+                INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_ext_inc}"
+            )
+        endif()
+    endif()
+endforeach()

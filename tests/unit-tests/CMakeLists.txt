@@ -13,4 +13,4 @@ target_compile_features(unit-tests PRIVATE cxx_std_17)
 
 target_compile_definitions(unit-tests PUBLIC TEST_DATA_DIR=${TEST_DATA_DIR})
 
-target_link_libraries(unit-tests PRIVATE doctest rapidobj)
+target_link_libraries(unit-tests PRIVATE doctest rapidobj rapidobj::warnings)

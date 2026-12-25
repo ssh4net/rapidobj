@@ -21,6 +21,15 @@ option(RAPIDOBJ_BuildExamples "Build Examples." OFF)
 set(RAPIDOBJ_INCLUDE_DIR "${CMAKE_INSTALL_INCLUDEDIR}" CACHE STRING "Header Include Folder.")
 set(RAPIDOBJ_CMAKE_DIR "${CMAKE_INSTALL_LIBDIR}/cmake" CACHE STRING "CMake Config Folder.")
 
+add_library(rapidobj_warnings INTERFACE)
+add_library(rapidobj::warnings ALIAS rapidobj_warnings)
+
+if(MSVC OR (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC"))
+    target_compile_options(rapidobj_warnings INTERFACE $<$<COMPILE_LANGUAGE:CXX>:/W4 /WX>)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    target_compile_options(rapidobj_warnings INTERFACE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic -Werror>)
+endif()
+
 if (RAPIDOBJ_BuildTests OR RAPIDOBJ_BuildTools)
     add_subdirectory(external EXCLUDE_FROM_ALL)
 endif()

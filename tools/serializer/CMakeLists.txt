@@ -11,4 +11,4 @@ target_include_directories(serializer PUBLIC include)
 
 target_compile_features(serializer PRIVATE cxx_std_17)
 
-target_link_libraries(serializer PUBLIC rapidobj PRIVATE cereal xxhash)
+target_link_libraries(serializer PUBLIC rapidobj PRIVATE cereal xxhash rapidobj::warnings)

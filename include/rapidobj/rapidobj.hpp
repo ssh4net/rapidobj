@@ -30,6 +30,7 @@ OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 #include <cfloat>
 #include <charconv>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -43,11 +44,25 @@ OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 #include <variant>
 #include <vector>
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
+#if defined(__AVX2__) || defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <immintrin.h>
+#define RAPIDOBJ_HAS_SSE2 1
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #if defined(__linux__) || defined(__EMSCRIPTEN__)
 
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if !defined(__EMSCRIPTEN__)
+#include <sys/mman.h>
+#endif
 
 #elif _WIN32
 
@@ -62,7 +77,9 @@ OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 #elif __APPLE__
 
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #endif
@@ -4185,19 +4202,798 @@ inline std::error_code make_error_code(rapidobj_errc err)
 
 namespace detail {
 
-constexpr std::size_t operator"" _GiB(unsigned long long int gibibytes) noexcept
+constexpr std::size_t operator""_GiB(unsigned long long int gibibytes) noexcept
 {
-    return static_cast<std::size_t>(1024 * 1024 * 1024 * gibibytes);
+    return static_cast<std::size_t>(1024ULL * 1024ULL * 1024ULL * gibibytes);
 }
 
-constexpr std::size_t operator"" _MiB(unsigned long long int mebibytes) noexcept
+constexpr std::size_t operator""_MiB(unsigned long long int mebibytes) noexcept
 {
-    return static_cast<std::size_t>(1024 * 1024 * mebibytes);
+    return static_cast<std::size_t>(1024ULL * 1024ULL * mebibytes);
 }
 
-constexpr std::size_t operator"" _KiB(unsigned long long int kibibytes) noexcept
+constexpr std::size_t operator""_KiB(unsigned long long int kibibytes) noexcept
 {
-    return static_cast<std::size_t>(1024 * kibibytes);
+    return static_cast<std::size_t>(1024ULL * kibibytes);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+#define RAPIDOBJ_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define RAPIDOBJ_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define RAPIDOBJ_PREFETCH(p) __builtin_prefetch((p), 0, 1)
+#else
+#define RAPIDOBJ_LIKELY(x)   (x)
+#define RAPIDOBJ_UNLIKELY(x) (x)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#define RAPIDOBJ_PREFETCH(p) _mm_prefetch(reinterpret_cast<const char*>(p), _MM_HINT_T0)
+#else
+#define RAPIDOBJ_PREFETCH(p) ((void)0)
+#endif
+#endif
+
+inline size_t GetHardwareConcurrency() noexcept
+{
+    static const size_t hw = std::max<size_t>(1, static_cast<size_t>(std::thread::hardware_concurrency()));
+    return hw;
+}
+
+inline size_t QueryAvailableMemoryBytes() noexcept
+{
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+    int fd = open("/proc/meminfo", O_RDONLY);
+    if (fd >= 0) {
+        char    buf[1024];
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n > 0) {
+            buf[n] = '\0';
+            if (const char* pos = std::strstr(buf, "MemAvailable:")) {
+                pos += 13;
+                while (*pos == ' ' || *pos == '\t') {
+                    ++pos;
+                }
+                size_t kib = 0;
+                while (*pos >= '0' && *pos <= '9') {
+                    kib = kib * 10 + static_cast<size_t>(*pos - '0');
+                    ++pos;
+                }
+                if (kib > 0) {
+                    return kib * 1024ULL;
+                }
+            }
+        }
+    }
+    long pages     = sysconf(_SC_AVPHYS_PAGES);
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page_size > 0) {
+        return static_cast<size_t>(pages) * static_cast<size_t>(page_size);
+    }
+    return 4_GiB;
+#elif defined(_WIN32)
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st)) {
+        return static_cast<size_t>(st.ullAvailPhys);
+    }
+    return 4_GiB;
+#elif defined(__APPLE__)
+    uint64_t mem  = 0;
+    size_t   size = sizeof(mem);
+    if (sysctlbyname("hw.memsize", &mem, &size, nullptr, 0) == 0 && mem > 0) {
+        return static_cast<size_t>(mem / 2);
+    }
+    return 4_GiB;
+#else
+    return 1_GiB;
+#endif
+}
+
+inline void AdviseHugePages(void* ptr, size_t bytes) noexcept
+{
+#if defined(__linux__) && defined(MADV_HUGEPAGE) && !defined(__EMSCRIPTEN__)
+    if (bytes >= 2_MiB && ptr != nullptr) {
+        constexpr uintptr_t kPageMask = 4095;
+        uintptr_t           addr      = reinterpret_cast<uintptr_t>(ptr);
+        uintptr_t           aligned   = (addr + kPageMask) & ~kPageMask;
+        uintptr_t           end       = addr + bytes;
+        if (end > aligned) {
+            size_t len = static_cast<size_t>(end - aligned) & ~size_t(4095);
+            if (len >= 2_MiB) {
+                (void)madvise(reinterpret_cast<void*>(aligned), len, MADV_HUGEPAGE);
+            }
+        }
+    }
+#else
+    (void)ptr;
+    (void)bytes;
+#endif
+}
+
+template <typename T>
+inline Array<T> AllocateFastArray(size_t count)
+{
+    Array<T> arr(count);
+    if (count > 0) {
+        AdviseHugePages(arr.data(), count * sizeof(T));
+    }
+    return arr;
+}
+
+inline unsigned CountTrailingZeros32(uint32_t mask) noexcept
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    unsigned long idx = 0;
+    _BitScanForward(&idx, static_cast<unsigned long>(mask));
+    return static_cast<unsigned>(idx);
+#else
+    return static_cast<unsigned>(__builtin_ctz(mask));
+#endif
+}
+
+inline unsigned CountTrailingZeros64(uint64_t mask) noexcept
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_M_X64) || defined(_M_ARM64)
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, mask);
+    return static_cast<unsigned>(idx);
+#else
+    unsigned long idx = 0;
+    if (_BitScanForward(&idx, static_cast<unsigned long>(mask))) {
+        return static_cast<unsigned>(idx);
+    }
+    _BitScanForward(&idx, static_cast<unsigned long>(mask >> 32));
+    return static_cast<unsigned>(idx + 32);
+#endif
+#else
+    return static_cast<unsigned>(__builtin_ctzll(mask));
+#endif
+}
+
+inline unsigned PopCount32(uint32_t v) noexcept
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(__AVX2__) || defined(__POPCNT__)
+    return static_cast<unsigned>(__popcnt(v));
+#else
+    v = v - ((v >> 1) & 0x55555555u);
+    v = (v & 0x33333333u) + ((v >> 2) & 0x33333333u);
+    return static_cast<unsigned>((((v + (v >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24);
+#endif
+#else
+    return static_cast<unsigned>(__builtin_popcount(v));
+#endif
+}
+
+inline const char* FindNewlineFast(const char* p, const char* end) noexcept
+{
+#if defined(__AVX2__)
+    const __m256i vnl = _mm256_set1_epi8('\n');
+    while (p + 32 <= end) {
+        __m256i  v    = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+        uint32_t mask = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vnl)));
+        if (mask != 0) {
+            return p + CountTrailingZeros32(mask);
+        }
+        p += 32;
+    }
+#elif defined(RAPIDOBJ_HAS_SSE2)
+    const __m128i vnl = _mm_set1_epi8('\n');
+    while (p + 16 <= end) {
+        __m128i  v    = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+        uint32_t mask = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(v, vnl)));
+        if (mask != 0) {
+            return p + CountTrailingZeros32(mask);
+        }
+        p += 16;
+    }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    const uint8x16_t vnl = vdupq_n_u8(static_cast<uint8_t>('\n'));
+    while (p + 16 <= end) {
+        uint8x16_t cmp = vceqq_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(p)), vnl);
+        if (vmaxvq_u8(cmp) != 0) {
+            for (int k = 0; k < 16; ++k) {
+                if (p[k] == '\n') {
+                    return p + k;
+                }
+            }
+        }
+        p += 16;
+    }
+#endif
+    while (p < end) {
+        if (*p == '\n') {
+            return p;
+        }
+        ++p;
+    }
+    return nullptr;
+}
+
+inline const char* SkipSpacesFast(const char* p, const char* end) noexcept
+{
+    while (p < end && (*p == ' ' || *p == '\t')) {
+        ++p;
+    }
+    return p;
+}
+
+inline const char* SkipSpacesSentinel(const char* p) noexcept
+{
+    while (*p == ' ' || *p == '\t') {
+        ++p;
+    }
+    return p;
+}
+
+inline const char* ParseFastInt(const char* p, const char* end, int& out, bool& ok) noexcept
+{
+    if (RAPIDOBJ_UNLIKELY(p >= end)) {
+        ok = false;
+        return p;
+    }
+    bool neg = (*p == '-');
+    p += neg;
+    if (RAPIDOBJ_UNLIKELY(p >= end)) {
+        ok = false;
+        return p;
+    }
+    unsigned d0 = static_cast<unsigned>(static_cast<unsigned char>(*p)) - '0';
+    if (RAPIDOBJ_UNLIKELY(d0 > 9)) {
+        ok = false;
+        return p;
+    }
+
+    uint64_t val = 0;
+#if FASTFLOAT_IS_BIG_ENDIAN == 0
+    if (p + 8 <= end) {
+        uint64_t w = 0;
+        std::memcpy(&w, p, 8);
+        if ((((w & 0xF0F0F0F0F0F0F0F0ULL) ^ 0x3030303030303030ULL) |
+             (((w + 0x0606060606060606ULL) & 0xF0F0F0F0F0F0F0F0ULL) ^ 0x3030303030303030ULL)) == 0) {
+            val = fast_float::parse_eight_digits_unrolled(w);
+            p += 8;
+        } else {
+            uint32_t w4 = static_cast<uint32_t>(w);
+            if ((((w4 & 0xF0F0F0F0u) ^ 0x30303030u) |
+                 (((w4 + 0x06060606u) & 0xF0F0F0F0u) ^ 0x30303030u)) == 0) {
+                w4 -= 0x30303030u;
+                w4  = ((w4 * 2561u) >> 8) & 0x00FF00FFu;
+                val = (w4 * 6553601u) >> 16;
+                p += 4;
+            } else {
+                val = d0;
+                ++p;
+            }
+        }
+    } else if (p + 4 <= end) {
+        uint32_t w4 = 0;
+        std::memcpy(&w4, p, 4);
+        if ((((w4 & 0xF0F0F0F0u) ^ 0x30303030u) |
+             (((w4 + 0x06060606u) & 0xF0F0F0F0u) ^ 0x30303030u)) == 0) {
+            w4 -= 0x30303030u;
+            w4  = ((w4 * 2561u) >> 8) & 0x00FF00FFu;
+            val = (w4 * 6553601u) >> 16;
+            p += 4;
+        } else {
+            val = d0;
+            ++p;
+        }
+    } else {
+        val = d0;
+        ++p;
+    }
+#else
+    val = d0;
+    ++p;
+#endif
+
+    while (p < end) {
+        unsigned d = static_cast<unsigned>(static_cast<unsigned char>(*p)) - '0';
+        if (d > 9) {
+            break;
+        }
+        val = val * 10 + d;
+        if (RAPIDOBJ_UNLIKELY(val > 2147483648ULL)) {
+            ok = false;
+            return p;
+        }
+        ++p;
+    }
+
+    if (neg) {
+        if (RAPIDOBJ_UNLIKELY(val > 2147483648ULL)) {
+            ok = false;
+            return p;
+        }
+        out = static_cast<int>(-static_cast<int64_t>(val));
+    } else {
+        if (RAPIDOBJ_UNLIKELY(val > 2147483647ULL)) {
+            ok = false;
+            return p;
+        }
+        out = static_cast<int>(val);
+    }
+    ok = true;
+    return p;
+}
+
+inline const char* ParseFastFloat(const char* p, const char* end, float& out, bool& ok) noexcept
+{
+    static constexpr float kPow10f[11] = {
+        1.0f, 1e1f, 1e2f, 1e3f, 1e4f, 1e5f, 1e6f, 1e7f, 1e8f, 1e9f, 1e10f
+    };
+
+    if (RAPIDOBJ_UNLIKELY(p >= end)) {
+        ok = false;
+        return p;
+    }
+
+    const char* orig = p;
+    const bool  neg  = (*p == '-');
+    p += neg;
+
+    if (RAPIDOBJ_LIKELY(p < end)) {
+        unsigned d = static_cast<unsigned>(static_cast<unsigned char>(*p)) - '0';
+        if (RAPIDOBJ_LIKELY(d <= 9)) {
+            uint64_t mantissa = d;
+            ++p;
+            while (p < end) {
+                unsigned c = static_cast<unsigned>(static_cast<unsigned char>(*p)) - '0';
+                if (c > 9) {
+                    break;
+                }
+                if (RAPIDOBJ_UNLIKELY(mantissa > 99999999999999999ULL)) {
+                    auto [ptr, rc] = fast_float::from_chars(orig, end, out);
+                    ok             = (rc == std::errc());
+                    return ptr;
+                }
+                mantissa = mantissa * 10 + c;
+                ++p;
+            }
+
+            int64_t frac_digits = 0;
+            if (p < end && *p == '.') {
+                ++p;
+#if FASTFLOAT_IS_BIG_ENDIAN == 0
+                static constexpr uint64_t kPow10u64[9] = {
+                    1ULL, 10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL, 1000000ULL, 10000000ULL, 100000000ULL
+                };
+                if (p + 8 <= end && mantissa <= 9999999999ULL) {
+                    uint64_t w = 0;
+                    std::memcpy(&w, p, 8);
+                    uint64_t not_dig = ((w & 0xF0F0F0F0F0F0F0F0ULL) ^ 0x3030303030303030ULL) |
+                                       (((w + 0x0606060606060606ULL) & 0xF0F0F0F0F0F0F0F0ULL) ^ 0x3030303030303030ULL);
+                    if (not_dig == 0) {
+                        mantissa = mantissa * 100000000ULL + fast_float::parse_eight_digits_unrolled(w);
+                        frac_digits += 8;
+                        p += 8;
+                        if (p + 8 <= end && mantissa <= 9999999999ULL) {
+                            std::memcpy(&w, p, 8);
+                            not_dig = ((w & 0xF0F0F0F0F0F0F0F0ULL) ^ 0x3030303030303030ULL) |
+                                      (((w + 0x0606060606060606ULL) & 0xF0F0F0F0F0F0F0F0ULL) ^ 0x3030303030303030ULL);
+                            if (not_dig == 0) {
+                                mantissa = mantissa * 100000000ULL + fast_float::parse_eight_digits_unrolled(w);
+                                frac_digits += 8;
+                                p += 8;
+                            } else {
+                                unsigned n = CountTrailingZeros64(not_dig) >> 3;
+                                if (n > 0) {
+                                    unsigned shift  = (8u - n) * 8u;
+                                    uint64_t padded = (w << shift) | (0x3030303030303030ULL >> (64u - shift));
+                                    mantissa        = mantissa * kPow10u64[n] + fast_float::parse_eight_digits_unrolled(padded);
+                                    frac_digits += n;
+                                    p += n;
+                                }
+                            }
+                        }
+                    } else {
+                        unsigned n = CountTrailingZeros64(not_dig) >> 3;
+                        if (n > 0) {
+                            unsigned shift  = (8u - n) * 8u;
+                            uint64_t padded = (w << shift) | (0x3030303030303030ULL >> (64u - shift));
+                            mantissa        = mantissa * kPow10u64[n] + fast_float::parse_eight_digits_unrolled(padded);
+                            frac_digits += n;
+                            p += n;
+                        }
+                    }
+                }
+#endif
+                while (p < end) {
+                    unsigned c = static_cast<unsigned>(static_cast<unsigned char>(*p)) - '0';
+                    if (c > 9) {
+                        break;
+                    }
+                    if (RAPIDOBJ_UNLIKELY(mantissa > 99999999999999999ULL)) {
+                        auto [ptr, rc] = fast_float::from_chars(orig, end, out);
+                        ok             = (rc == std::errc());
+                        return ptr;
+                    }
+                    mantissa = mantissa * 10 + c;
+                    ++frac_digits;
+                    ++p;
+                }
+            }
+
+            int64_t exp = -frac_digits;
+            if (p < end && (*p == 'e' || *p == 'E')) {
+                const char* ep   = p + 1;
+                bool        eneg = false;
+                if (ep < end && (*ep == '-' || *ep == '+')) {
+                    eneg = (*ep == '-');
+                    ++ep;
+                }
+                if (RAPIDOBJ_LIKELY(ep < end)) {
+                    unsigned ed0 = static_cast<unsigned>(static_cast<unsigned char>(*ep)) - '0';
+                    if (RAPIDOBJ_LIKELY(ed0 <= 9)) {
+                        int64_t eval = ed0;
+                        ++ep;
+                        while (ep < end) {
+                            unsigned ed = static_cast<unsigned>(static_cast<unsigned char>(*ep)) - '0';
+                            if (ed > 9) {
+                                break;
+                            }
+                            if (eval < 1000) {
+                                eval = eval * 10 + ed;
+                            }
+                            ++ep;
+                        }
+                        if (eval <= 38) {
+                            exp += eneg ? -eval : eval;
+                            p = ep;
+                        } else {
+                            auto [ptr, rc] = fast_float::from_chars(orig, end, out);
+                            ok             = (rc == std::errc());
+                            return ptr;
+                        }
+                    } else {
+                        auto [ptr, rc] = fast_float::from_chars(orig, end, out);
+                        ok             = (rc == std::errc());
+                        return ptr;
+                    }
+                } else {
+                    auto [ptr, rc] = fast_float::from_chars(orig, end, out);
+                    ok             = (rc == std::errc());
+                    return ptr;
+                }
+            }
+
+            if (RAPIDOBJ_LIKELY(mantissa <= 16777215ULL && exp >= -10 && exp <= 10)) {
+                float val = static_cast<float>(mantissa);
+                if (exp < 0) {
+                    val /= kPow10f[-exp];
+                } else if (exp > 0) {
+                    val *= kPow10f[exp];
+                }
+                out = neg ? -val : val;
+                ok  = true;
+                return p;
+            }
+
+            if (RAPIDOBJ_LIKELY(exp >= -38 && exp <= 38)) {
+                auto am = fast_float::compute_float<fast_float::binary_format<float>>(exp, mantissa);
+                if (RAPIDOBJ_LIKELY(am.power2 >= 0)) {
+                    fast_float::to_float(neg, am, out);
+                    ok = true;
+                    return p;
+                }
+            }
+        }
+    }
+
+    auto [ptr, rc] = fast_float::from_chars(orig, end, out);
+    ok             = (rc == std::errc());
+    return ptr;
+}
+
+// Sentinel positive 1-based OBJ index parser (requires >= 8 readable bytes at p and '\n' before buffer end).
+// Returns 0-based index [0..INT_MAX-1], or 0xFFFFFFFFu on invalid/zero/overflow.
+inline uint32_t ParsePosIndexSentinel(const char*& p) noexcept
+{
+#if FASTFLOAT_IS_BIG_ENDIAN == 0
+    uint64_t w = 0;
+    std::memcpy(&w, p, 8);
+    const uint64_t not_dig = ((w & 0xF0F0F0F0F0F0F0F0ULL) ^ 0x3030303030303030ULL) |
+                             (((w + 0x0606060606060606ULL) & 0xF0F0F0F0F0F0F0F0ULL) ^ 0x3030303030303030ULL);
+    if (RAPIDOBJ_LIKELY(not_dig != 0)) {
+        const unsigned n = CountTrailingZeros64(not_dig) >> 3;
+        if (RAPIDOBJ_UNLIKELY(n == 0)) {
+            return 0xFFFFFFFFu;
+        }
+        const unsigned shift  = (8u - n) * 8u;
+        const uint64_t padded = (w << shift) | (0x3030303030303030ULL >> (64u - shift));
+        const uint32_t val    = fast_float::parse_eight_digits_unrolled(padded);
+        p += n;
+        return val - 1u;
+    }
+    uint64_t val = fast_float::parse_eight_digits_unrolled(w);
+    p += 8;
+    while (true) {
+        unsigned d = static_cast<unsigned>(static_cast<unsigned char>(*p)) - '0';
+        if (RAPIDOBJ_LIKELY(d > 9u)) {
+            break;
+        }
+        val = val * 10 + d;
+        if (RAPIDOBJ_UNLIKELY(val > 2147483647ULL)) {
+            return 0xFFFFFFFFu;
+        }
+        ++p;
+    }
+    return static_cast<uint32_t>(val - 1ULL);
+#else
+    unsigned d0 = static_cast<unsigned>(static_cast<unsigned char>(*p)) - '0';
+    if (RAPIDOBJ_UNLIKELY(d0 > 9u)) {
+        return 0xFFFFFFFFu;
+    }
+    uint64_t val = d0;
+    ++p;
+    while (true) {
+        unsigned d = static_cast<unsigned>(static_cast<unsigned char>(*p)) - '0';
+        if (d > 9u) {
+            break;
+        }
+        val = val * 10 + d;
+        if (RAPIDOBJ_UNLIKELY(val > 2147483647ULL)) {
+            return 0xFFFFFFFFu;
+        }
+        ++p;
+    }
+    return static_cast<uint32_t>(val - 1ULL);
+#endif
+}
+
+// Sentinel IEEE-754 exact float32 parser (requires >= 24 readable bytes at p and '\n' before end).
+inline const char* ParseFastFloatSentinel(const char* p, const char* end, float& out, bool& ok) noexcept
+{
+    static constexpr float kPow10f[11] = {
+        1.0f, 1e1f, 1e2f, 1e3f, 1e4f, 1e5f, 1e6f, 1e7f, 1e8f, 1e9f, 1e10f
+    };
+#if FASTFLOAT_IS_BIG_ENDIAN == 0
+    static constexpr uint64_t kPow10u64[9] = {
+        1ULL, 10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL, 1000000ULL, 10000000ULL, 100000000ULL
+    };
+#endif
+
+    const char* orig = p;
+    const bool  neg  = (*p == '-');
+    p += neg;
+
+    unsigned d = static_cast<unsigned>(static_cast<unsigned char>(*p)) - '0';
+    if (RAPIDOBJ_LIKELY(d <= 9u)) {
+        uint64_t mantissa = d;
+        ++p;
+        if (RAPIDOBJ_UNLIKELY(*p != '.')) {
+            while (true) {
+                unsigned c = static_cast<unsigned>(static_cast<unsigned char>(*p)) - '0';
+                if (c > 9u) {
+                    break;
+                }
+                if (RAPIDOBJ_UNLIKELY(mantissa > 99999999999999999ULL)) {
+                    auto [ptr, rc] = fast_float::from_chars(orig, end, out);
+                    ok             = (rc == std::errc());
+                    return ptr;
+                }
+                mantissa = mantissa * 10 + c;
+                ++p;
+            }
+        }
+
+        int64_t frac_digits = 0;
+        if (RAPIDOBJ_LIKELY(*p == '.')) {
+            ++p;
+#if FASTFLOAT_IS_BIG_ENDIAN == 0
+            if (RAPIDOBJ_LIKELY(mantissa <= 9999999999ULL)) {
+                uint64_t w = 0;
+                std::memcpy(&w, p, 8);
+                uint64_t not_dig = ((w & 0xF0F0F0F0F0F0F0F0ULL) ^ 0x3030303030303030ULL) |
+                                   (((w + 0x0606060606060606ULL) & 0xF0F0F0F0F0F0F0F0ULL) ^ 0x3030303030303030ULL);
+                if (RAPIDOBJ_LIKELY(not_dig != 0)) {
+                    unsigned n = CountTrailingZeros64(not_dig) >> 3;
+                    if (RAPIDOBJ_LIKELY(n > 0)) {
+                        unsigned shift  = (8u - n) * 8u;
+                        uint64_t padded = (w << shift) | (0x3030303030303030ULL >> (64u - shift));
+                        mantissa        = mantissa * kPow10u64[n] + fast_float::parse_eight_digits_unrolled(padded);
+                        frac_digits     = n;
+                        p += n;
+                    }
+                } else {
+                    mantissa    = mantissa * 100000000ULL + fast_float::parse_eight_digits_unrolled(w);
+                    frac_digits = 8;
+                    p += 8;
+                    if (mantissa <= 9999999999ULL) {
+                        std::memcpy(&w, p, 8);
+                        not_dig = ((w & 0xF0F0F0F0F0F0F0F0ULL) ^ 0x3030303030303030ULL) |
+                                  (((w + 0x0606060606060606ULL) & 0xF0F0F0F0F0F0F0F0ULL) ^ 0x3030303030303030ULL);
+                        if (not_dig != 0) {
+                            unsigned n = CountTrailingZeros64(not_dig) >> 3;
+                            if (n > 0) {
+                                unsigned shift  = (8u - n) * 8u;
+                                uint64_t padded = (w << shift) | (0x3030303030303030ULL >> (64u - shift));
+                                mantissa = mantissa * kPow10u64[n] + fast_float::parse_eight_digits_unrolled(padded);
+                                frac_digits += n;
+                                p += n;
+                            }
+                        } else {
+                            auto [ptr, rc] = fast_float::from_chars(orig, end, out);
+                            ok             = (rc == std::errc());
+                            return ptr;
+                        }
+                    }
+                }
+            }
+#endif
+            while (true) {
+                unsigned c = static_cast<unsigned>(static_cast<unsigned char>(*p)) - '0';
+                if (RAPIDOBJ_LIKELY(c > 9u)) {
+                    break;
+                }
+                if (RAPIDOBJ_UNLIKELY(mantissa > 99999999999999999ULL)) {
+                    auto [ptr, rc] = fast_float::from_chars(orig, end, out);
+                    ok             = (rc == std::errc());
+                    return ptr;
+                }
+                mantissa = mantissa * 10 + c;
+                ++frac_digits;
+                ++p;
+            }
+        }
+
+        int64_t exp = -frac_digits;
+        if (RAPIDOBJ_UNLIKELY(*p == 'e' || *p == 'E')) {
+            const char* ep   = p + 1;
+            const bool  eneg = (*ep == '-');
+            if (*ep == '-' || *ep == '+') {
+                ++ep;
+            }
+            unsigned ed0 = static_cast<unsigned>(static_cast<unsigned char>(*ep)) - '0';
+            if (RAPIDOBJ_LIKELY(ed0 <= 9u)) {
+                int64_t eval = ed0;
+                ++ep;
+                while (true) {
+                    unsigned ed = static_cast<unsigned>(static_cast<unsigned char>(*ep)) - '0';
+                    if (ed > 9u) {
+                        break;
+                    }
+                    if (eval < 1000) {
+                        eval = eval * 10 + ed;
+                    }
+                    ++ep;
+                }
+                if (eval <= 38) {
+                    exp += eneg ? -eval : eval;
+                    p = ep;
+                } else {
+                    auto [ptr, rc] = fast_float::from_chars(orig, end, out);
+                    ok             = (rc == std::errc());
+                    return ptr;
+                }
+            } else {
+                auto [ptr, rc] = fast_float::from_chars(orig, end, out);
+                ok             = (rc == std::errc());
+                return ptr;
+            }
+        }
+
+        if (RAPIDOBJ_LIKELY(mantissa <= 16777215ULL && exp >= -10 && exp <= 10)) {
+            float val = static_cast<float>(mantissa);
+            if (exp < 0) {
+                val /= kPow10f[-exp];
+            } else if (exp > 0) {
+                val *= kPow10f[exp];
+            }
+            out = neg ? -val : val;
+            ok  = true;
+            return p;
+        }
+
+        if (RAPIDOBJ_LIKELY(exp >= -38 && exp <= 38)) {
+            auto am = fast_float::compute_float<fast_float::binary_format<float>>(exp, mantissa);
+            if (RAPIDOBJ_LIKELY(am.power2 >= 0)) {
+                fast_float::to_float(neg, am, out);
+                ok = true;
+                return p;
+            }
+        }
+    }
+
+    auto [ptr, rc] = fast_float::from_chars(orig, end, out);
+    ok             = (rc == std::errc());
+    return ptr;
+}
+
+inline const char*
+ScanTokensUntilNewlineFast(const char* p, const char* end, size_t& out_tokens, bool* out_has_neg = nullptr) noexcept
+{
+    size_t   tokens      = 0;
+    uint32_t prev_was_ws = 1u;
+    uint32_t any_neg     = 0u;
+
+#if defined(__AVX2__)
+    const __m256i v_nl = _mm256_set1_epi8('\n');
+    const __m256i v_sp = _mm256_set1_epi8(' ');
+    const __m256i v_tb = _mm256_set1_epi8('\t');
+    const __m256i v_cr = _mm256_set1_epi8('\r');
+    const __m256i v_mn = _mm256_set1_epi8('-');
+    while (p + 32 <= end) {
+        __m256i  v       = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+        uint32_t nl_mask = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_nl)));
+        __m256i  ws      = _mm256_or_si256(
+            _mm256_or_si256(_mm256_cmpeq_epi8(v, v_sp), _mm256_cmpeq_epi8(v, v_tb)), _mm256_cmpeq_epi8(v, v_cr));
+        uint32_t ws_mask = static_cast<uint32_t>(_mm256_movemask_epi8(ws));
+        uint32_t mn_mask = out_has_neg ? static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_mn))) : 0u;
+        if (nl_mask != 0) {
+            unsigned nl_pos = CountTrailingZeros32(nl_mask);
+            uint32_t valid  = (nl_pos == 0) ? 0u : ((1u << nl_pos) - 1u);
+            uint32_t starts = valid & (~ws_mask) & ((ws_mask << 1) | prev_was_ws);
+            tokens += static_cast<size_t>(PopCount32(starts));
+            any_neg |= (mn_mask & valid);
+            if (out_has_neg && any_neg != 0) {
+                *out_has_neg = true;
+            }
+            out_tokens = tokens;
+            return p + nl_pos;
+        }
+        uint32_t starts = (~ws_mask) & ((ws_mask << 1) | prev_was_ws);
+        tokens += static_cast<size_t>(PopCount32(starts));
+        any_neg |= mn_mask;
+        prev_was_ws = ws_mask >> 31;
+        p += 32;
+    }
+#elif defined(RAPIDOBJ_HAS_SSE2)
+    const __m128i v_nl = _mm_set1_epi8('\n');
+    const __m128i v_sp = _mm_set1_epi8(' ');
+    const __m128i v_tb = _mm_set1_epi8('\t');
+    const __m128i v_cr = _mm_set1_epi8('\r');
+    const __m128i v_mn = _mm_set1_epi8('-');
+    while (p + 16 <= end) {
+        __m128i  v       = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+        uint32_t nl_mask = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(v, v_nl)));
+        __m128i  ws      = _mm_or_si128(
+            _mm_or_si128(_mm_cmpeq_epi8(v, v_sp), _mm_cmpeq_epi8(v, v_tb)), _mm_cmpeq_epi8(v, v_cr));
+        uint32_t ws_mask = static_cast<uint32_t>(_mm_movemask_epi8(ws));
+        uint32_t mn_mask = out_has_neg ? static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(v, v_mn))) : 0u;
+        if (nl_mask != 0) {
+            unsigned nl_pos = CountTrailingZeros32(nl_mask);
+            uint32_t valid  = (nl_pos == 0) ? 0u : ((1u << nl_pos) - 1u);
+            uint32_t starts = valid & (~ws_mask) & ((ws_mask << 1) | prev_was_ws);
+            tokens += static_cast<size_t>(PopCount32(starts));
+            any_neg |= (mn_mask & valid);
+            if (out_has_neg && any_neg != 0) {
+                *out_has_neg = true;
+            }
+            out_tokens = tokens;
+            return p + nl_pos;
+        }
+        uint32_t starts = 0xFFFFu & (~ws_mask) & ((ws_mask << 1) | prev_was_ws);
+        tokens += static_cast<size_t>(PopCount32(starts));
+        any_neg |= mn_mask;
+        prev_was_ws = (ws_mask >> 15) & 1u;
+        p += 16;
+    }
+#endif
+
+    while (p < end) {
+        const char ch = *p;
+        if (ch == '\n') {
+            if (out_has_neg && any_neg != 0) {
+                *out_has_neg = true;
+            }
+            out_tokens = tokens;
+            return p;
+        }
+        if (out_has_neg && ch == '-') {
+            any_neg = 1u;
+        }
+        const uint32_t is_ws = (ch == ' ' || ch == '\t' || ch == '\r') ? 1u : 0u;
+        tokens += (prev_was_ws & (is_ws ^ 1u));
+        prev_was_ws = is_ws;
+        ++p;
+    }
+    if (out_has_neg && any_neg != 0) {
+        *out_has_neg = true;
+    }
+    out_tokens = tokens;
+    return nullptr;
 }
 
 static constexpr auto kMaxLineLength      = 4_KiB;
@@ -4660,7 +5456,7 @@ struct FillIds final {
         }
 
         auto index = static_cast<size_t>(it - m_src->begin());
-        if (m_src->at(index).offset != m_start) {
+        if ((*m_src)[index].offset != m_start) {
             --index;
         }
 
@@ -4669,8 +5465,8 @@ struct FillIds final {
         auto start = m_start;
 
         while (size > 0 && index < m_src->size() - 1) {
-            auto count = std::min(size, m_src->at(index + 1).offset - start);
-            std::fill_n(dst, count, m_src->at(index).id);
+            auto count = std::min(size, (*m_src)[index + 1].offset - start);
+            std::fill_n(dst, count, (*m_src)[index].id);
             start += count;
             dst += count;
             size -= count;
@@ -4704,6 +5500,33 @@ struct CopyIndices final {
 
     auto Execute() const noexcept
     {
+        if (m_offset_flags == nullptr) {
+            const int max_pos = static_cast<int>(m_count.position);
+            const int max_tex = static_cast<int>(m_count.texcoord);
+            const int max_nrm = static_cast<int>(m_count.normal);
+            bool      oob     = false;
+            for (size_t i = 0; i != m_size; ++i) {
+                const int pi = m_src[i].position_index;
+                const int ti = m_src[i].texcoord_index;
+                const int ni = m_src[i].normal_index;
+                oob |= (pi < 0 || pi >= max_pos);
+                oob |= (ti < -1 || ti >= max_tex);
+                oob |= (ni < -1 || ni >= max_nrm);
+            }
+            if (RAPIDOBJ_UNLIKELY(oob)) {
+                return rapidobj_errc::IndexOutOfBoundsError;
+            }
+            std::memcpy(m_dst, m_src, m_size * sizeof(Index));
+            return rapidobj_errc::Success;
+        }
+
+        const int off_pos = static_cast<int>(m_offset.position);
+        const int off_tex = static_cast<int>(m_offset.texcoord);
+        const int off_nrm = static_cast<int>(m_offset.normal);
+        const int max_pos = static_cast<int>(m_count.position);
+        const int max_tex = static_cast<int>(m_count.texcoord);
+        const int max_nrm = static_cast<int>(m_count.normal);
+
         for (size_t i = 0; i != m_size; ++i) {
             auto position_index = m_src[i].position_index;
             auto texcoord_index = m_src[i].texcoord_index;
@@ -4713,27 +5536,27 @@ struct CopyIndices final {
             bool is_out_of_bounds = false;
 
             if (offset_flags & ApplyOffset::Position) {
-                position_index += static_cast<int>(m_offset.position);
+                position_index += off_pos;
             }
-            is_out_of_bounds |= position_index < 0 || position_index >= static_cast<int>(m_count.position);
+            is_out_of_bounds |= position_index < 0 || position_index >= max_pos;
 
             if (offset_flags & ApplyOffset::Texcoord) {
-                texcoord_index += static_cast<int>(m_offset.texcoord);
+                texcoord_index += off_tex;
                 is_out_of_bounds |= texcoord_index < 0;
             } else {
                 is_out_of_bounds |= texcoord_index < -1;
             }
-            is_out_of_bounds |= texcoord_index >= static_cast<int>(m_count.texcoord);
+            is_out_of_bounds |= texcoord_index >= max_tex;
 
             if (offset_flags & ApplyOffset::Normal) {
-                normal_index += static_cast<int>(m_offset.normal);
+                normal_index += off_nrm;
                 is_out_of_bounds |= normal_index < 0;
             } else {
                 is_out_of_bounds |= normal_index < -1;
             }
-            is_out_of_bounds |= normal_index >= static_cast<int>(m_count.normal);
+            is_out_of_bounds |= normal_index >= max_nrm;
 
-            if (is_out_of_bounds) {
+            if (RAPIDOBJ_UNLIKELY(is_out_of_bounds)) {
                 return rapidobj_errc::IndexOutOfBoundsError;
             }
 
@@ -4809,7 +5632,8 @@ auto CopyIndices::Subdivide(size_t num) const noexcept
     tasks.reserve(num);
     for (size_t i = 0; i != num; ++i) {
         auto end = (1 + i) * m_size / num;
-        tasks.push_back(CopyIndices(m_dst + begin, m_src + begin, m_offset_flags, end - begin, m_offset, m_count));
+        const OffsetFlags* flags_ptr = m_offset_flags ? (m_offset_flags + begin) : nullptr;
+        tasks.push_back(CopyIndices(m_dst + begin, m_src + begin, flags_ptr, end - begin, m_offset, m_count));
         begin = end;
     }
     return tasks;
@@ -4859,15 +5683,16 @@ class File final {
     {
         auto filepath_string = filepath.string();
 
-        if (-1 == stat(filepath_string.c_str(), &m_info)) {
+        m_fd = open(filepath_string.c_str(), O_RDONLY);
+        if (-1 == m_fd) {
             m_error = std::error_code(errno, std::system_category());
             return;
         }
 
-        m_fd = open(filepath_string.c_str(), O_RDONLY);
-
-        if (-1 == m_fd) {
+        if (-1 == fstat(m_fd, &m_info)) {
             m_error = std::error_code(errno, std::system_category());
+            close(m_fd);
+            m_fd = -1;
         }
     }
     File(const File&)            = delete;
@@ -4903,7 +5728,9 @@ struct FileReader : Reader {
 
         ++m_num_requests;
 
+#ifdef RAPIDOBJ_ENABLE_DEBUG_TIMING
         auto t1 = std::chrono::steady_clock::now();
+#endif
 
         m_offset = offset;
         m_size   = size;
@@ -4913,22 +5740,26 @@ struct FileReader : Reader {
         readahead(m_fd, offset, size);
 #endif
 
+#ifdef RAPIDOBJ_ENABLE_DEBUG_TIMING
         auto t2 = std::chrono::steady_clock::now();
-
         m_submit_time += t2 - t1;
+#endif
 
         return {};
     }
 
     ReadResult WaitForResult() override
     {
+#ifdef RAPIDOBJ_ENABLE_DEBUG_TIMING
         auto t1 = std::chrono::steady_clock::now();
+#endif
 
         auto result = pread64(m_fd, m_buffer, m_size, m_offset);
 
+#ifdef RAPIDOBJ_ENABLE_DEBUG_TIMING
         auto t2 = std::chrono::steady_clock::now();
-
         m_wait_time += t2 - t1;
+#endif
 
         if (result < 0) {
             auto error = std::error_code(errno, std::system_category());
@@ -4949,6 +5780,93 @@ struct FileReader : Reader {
     char*  m_buffer{};
 };
 
+class MappedFile final {
+  public:
+    MappedFile(const File& file) noexcept
+    {
+#ifndef __EMSCRIPTEN__
+        const size_t sz = file.size();
+        if (sz == 0) {
+            return;
+        }
+        void* p = mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, file.handle(), 0);
+        if (p != MAP_FAILED) {
+            m_data = static_cast<const char*>(p);
+            m_size = sz;
+            (void)madvise(p, sz, MADV_SEQUENTIAL);
+        }
+#else
+        (void)file;
+#endif
+    }
+    MappedFile(const MappedFile&)            = delete;
+    MappedFile& operator=(const MappedFile&) = delete;
+    ~MappedFile() noexcept
+    {
+#ifndef __EMSCRIPTEN__
+        if (m_data != nullptr) {
+            munmap(const_cast<char*>(m_data), m_size);
+        }
+#endif
+    }
+
+    explicit operator bool() const noexcept { return m_data != nullptr; }
+    const char* data() const noexcept { return m_data; }
+    size_t      size() const noexcept { return m_size; }
+
+    void AdviseWillNeed(size_t offset, size_t len) const noexcept
+    {
+#ifndef __EMSCRIPTEN__
+        if (m_data != nullptr && len > 0) {
+            const size_t aligned_off = offset & ~size_t(4095);
+            const size_t end_off     = std::min(m_size, offset + len);
+            if (end_off > aligned_off) {
+                (void)madvise(const_cast<char*>(m_data + aligned_off), end_off - aligned_off, MADV_WILLNEED);
+            }
+        }
+#else
+        (void)offset;
+        (void)len;
+#endif
+    }
+
+    void AdviseDontNeed(size_t offset, size_t len) const noexcept
+    {
+#ifndef __EMSCRIPTEN__
+        if (m_data != nullptr && len >= 4096) {
+            const size_t aligned_off = (offset + 4095) & ~size_t(4095);
+            const size_t end_off     = (offset + len) & ~size_t(4095);
+            if (end_off > aligned_off) {
+                (void)madvise(const_cast<char*>(m_data + aligned_off), end_off - aligned_off, MADV_DONTNEED);
+            }
+        }
+#else
+        (void)offset;
+        (void)len;
+#endif
+    }
+
+  private:
+    const char* m_data{};
+    size_t      m_size{};
+};
+
+inline bool ReadWholeFile(const File& file, char* dst, size_t size) noexcept
+{
+    size_t total = 0;
+    while (total < size) {
+        ssize_t n = pread64(file.handle(), dst + total, size - total, static_cast<off64_t>(total));
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        total += static_cast<size_t>(n);
+    }
+    return true;
+}
+
 #elif _WIN32
 
 inline auto AlignedAllocate(size_t size, size_t alignment)
@@ -4964,15 +5882,15 @@ class File final {
   public:
     File(const std::filesystem::path& filepath)
     {
-        auto filepath_string = filepath.string();
+        m_filepath = filepath.string();
 
         m_handle = CreateFileA(
-            filepath_string.c_str(),
+            m_filepath.c_str(),
             GENERIC_READ,
             FILE_SHARE_READ,
             nullptr,
             OPEN_EXISTING,
-            FILE_ATTRIBUTE_READONLY | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED,
+            FILE_ATTRIBUTE_READONLY | FILE_FLAG_SEQUENTIAL_SCAN,
             nullptr);
 
         if (m_handle == INVALID_HANDLE_VALUE) {
@@ -4996,9 +5914,10 @@ class File final {
     ~File() noexcept { Close(); }
 
     explicit operator bool() const noexcept { return m_handle != nullptr && m_handle != INVALID_HANDLE_VALUE; }
-    auto     handle() const noexcept { return m_handle; }
-    auto     size() const noexcept { return m_size; }
-    auto     error() const noexcept { return m_error; }
+    auto               handle() const noexcept { return m_handle; }
+    const std::string& filepath() const noexcept { return m_filepath; }
+    auto               size() const noexcept { return m_size; }
+    auto               error() const noexcept { return m_error; }
 
   private:
     void Close() noexcept
@@ -5009,6 +5928,7 @@ class File final {
         }
     }
 
+    std::string     m_filepath{};
     HANDLE          m_handle{};
     size_t          m_size{};
     std::error_code m_error{};
@@ -5021,14 +5941,29 @@ struct FileReader : Reader {
 
         if (m_handle == INVALID_HANDLE_VALUE) {
             m_error = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+            return;
         }
 
-        m_file = file.handle();
+        m_file = CreateFileA(
+            file.filepath().c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_READONLY | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED,
+            nullptr);
+
+        if (m_file == INVALID_HANDLE_VALUE) {
+            m_error = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+        }
     }
 
     ~FileReader() noexcept override
     {
-        if (m_handle != INVALID_HANDLE_VALUE) {
+        if (m_file != nullptr && m_file != INVALID_HANDLE_VALUE) {
+            CloseHandle(m_file);
+        }
+        if (m_handle != nullptr && m_handle != INVALID_HANDLE_VALUE) {
             CloseHandle(m_handle);
         }
     }
@@ -5040,7 +5975,9 @@ struct FileReader : Reader {
 
         ++m_num_requests;
 
+#ifdef RAPIDOBJ_ENABLE_DEBUG_TIMING
         auto t1 = std::chrono::steady_clock::now();
+#endif
 
         m_overlapped.hEvent     = m_handle;
         m_overlapped.Offset     = static_cast<DWORD>(offset);
@@ -5055,9 +5992,10 @@ struct FileReader : Reader {
             }
         }
 
+#ifdef RAPIDOBJ_ENABLE_DEBUG_TIMING
         auto t2 = std::chrono::steady_clock::now();
-
         m_submit_time += t2 - t1;
+#endif
 
         return error;
     }
@@ -5067,14 +6005,17 @@ struct FileReader : Reader {
         assert(m_handle && m_handle != INVALID_HANDLE_VALUE);
         assert(m_file && m_file != INVALID_HANDLE_VALUE);
 
+#ifdef RAPIDOBJ_ENABLE_DEBUG_TIMING
         auto t1 = std::chrono::steady_clock::now();
+#endif
 
         auto bytes_read = DWORD{};
         bool success    = GetOverlappedResult(m_handle, &m_overlapped, &bytes_read, TRUE);
 
+#ifdef RAPIDOBJ_ENABLE_DEBUG_TIMING
         auto t2 = std::chrono::steady_clock::now();
-
         m_wait_time += t2 - t1;
+#endif
 
         if (!success) {
             if (auto ec = GetLastError(); ec != ERROR_HANDLE_EOF) {
@@ -5094,6 +6035,80 @@ struct FileReader : Reader {
     OVERLAPPED m_overlapped{};
 };
 
+class MappedFile final {
+  public:
+    MappedFile(const File& file) noexcept
+    {
+        const size_t sz = file.size();
+        if (sz == 0) {
+            return;
+        }
+        m_mapping = CreateFileMappingA(file.handle(), nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (m_mapping != nullptr) {
+            void* p = MapViewOfFile(m_mapping, FILE_MAP_READ, 0, 0, 0);
+            if (p != nullptr) {
+                m_data = static_cast<const char*>(p);
+                m_size = sz;
+            } else {
+                CloseHandle(m_mapping);
+                m_mapping = nullptr;
+            }
+        }
+    }
+    MappedFile(const MappedFile&)            = delete;
+    MappedFile& operator=(const MappedFile&) = delete;
+    ~MappedFile() noexcept
+    {
+        if (m_data != nullptr) {
+            UnmapViewOfFile(m_data);
+        }
+        if (m_mapping != nullptr) {
+            CloseHandle(m_mapping);
+        }
+    }
+
+    explicit operator bool() const noexcept { return m_data != nullptr; }
+    const char* data() const noexcept { return m_data; }
+    size_t      size() const noexcept { return m_size; }
+    void        AdviseWillNeed(size_t offset, size_t len) const noexcept
+    {
+        if (m_data == nullptr || len == 0) {
+            return;
+        }
+        struct RangeEntry {
+            PVOID  VirtualAddress;
+            SIZE_T NumberOfBytes;
+        };
+        using PrefetchFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, RangeEntry*, ULONG);
+        static const PrefetchFn fn = reinterpret_cast<PrefetchFn>(
+            GetProcAddress(GetModuleHandleA("kernel32.dll"), "PrefetchVirtualMemory"));
+        if (fn != nullptr) {
+            RangeEntry entry{ const_cast<char*>(m_data + offset), std::min(len, m_size - offset) };
+            fn(GetCurrentProcess(), 1, &entry, 0);
+        }
+    }
+    void AdviseDontNeed(size_t, size_t) const noexcept {}
+
+  private:
+    HANDLE      m_mapping{};
+    const char* m_data{};
+    size_t      m_size{};
+};
+
+inline bool ReadWholeFile(const File& file, char* dst, size_t size) noexcept
+{
+    size_t total = 0;
+    while (total < size) {
+        const DWORD to_read = static_cast<DWORD>(std::min<size_t>(size - total, 0x40000000ULL));
+        DWORD       got     = 0;
+        if (!ReadFile(file.handle(), dst + total, to_read, &got, nullptr) || got == 0) {
+            return false;
+        }
+        total += static_cast<size_t>(got);
+    }
+    return true;
+}
+
 #elif __APPLE__
 
 inline auto AlignedAllocate(size_t size, size_t alignment)
@@ -5111,15 +6126,16 @@ class File final {
     {
         auto filepath_string = filepath.string();
 
-        if (-1 == stat(filepath_string.c_str(), &m_info)) {
+        m_fd = open(filepath_string.c_str(), O_RDONLY);
+        if (-1 == m_fd) {
             m_error = std::error_code(errno, std::system_category());
             return;
         }
 
-        m_fd = open(filepath_string.c_str(), O_RDONLY);
-
-        if (-1 == m_fd) {
+        if (-1 == fstat(m_fd, &m_info)) {
             m_error = std::error_code(errno, std::system_category());
+            close(m_fd);
+            m_fd = -1;
         }
     }
     File(const File&)            = delete;
@@ -5212,6 +6228,66 @@ struct FileReader : Reader {
     size_t m_size{};
     char*  m_buffer{};
 };
+
+class MappedFile final {
+  public:
+    MappedFile(const File& file) noexcept
+    {
+        const size_t sz = file.size();
+        if (sz == 0) {
+            return;
+        }
+        void* p = mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, file.handle(), 0);
+        if (p != MAP_FAILED) {
+            m_data = static_cast<const char*>(p);
+            m_size = sz;
+            (void)madvise(p, sz, MADV_SEQUENTIAL);
+        }
+    }
+    MappedFile(const MappedFile&)            = delete;
+    MappedFile& operator=(const MappedFile&) = delete;
+    ~MappedFile() noexcept
+    {
+        if (m_data != nullptr) {
+            munmap(const_cast<char*>(m_data), m_size);
+        }
+    }
+
+    explicit operator bool() const noexcept { return m_data != nullptr; }
+    const char* data() const noexcept { return m_data; }
+    size_t      size() const noexcept { return m_size; }
+    void        AdviseWillNeed(size_t, size_t) const noexcept {}
+    void        AdviseDontNeed(size_t offset, size_t len) const noexcept
+    {
+        if (m_data != nullptr && len >= 4096) {
+            const size_t aligned_off = (offset + 4095) & ~size_t(4095);
+            const size_t end_off     = (offset + len) & ~size_t(4095);
+            if (end_off > aligned_off) {
+                (void)madvise(const_cast<char*>(m_data + aligned_off), end_off - aligned_off, MADV_DONTNEED);
+            }
+        }
+    }
+
+  private:
+    const char* m_data{};
+    size_t      m_size{};
+};
+
+inline bool ReadWholeFile(const File& file, char* dst, size_t size) noexcept
+{
+    size_t total = 0;
+    while (total < size) {
+        ssize_t n = pread(file.handle(), dst + total, size - total, static_cast<off_t>(total));
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        total += static_cast<size_t>(n);
+    }
+    return true;
+}
 
 #endif
 
@@ -5459,38 +6535,50 @@ inline std::string DumpDebug(const SharedContext& context)
 
 inline auto ParseXReals(std::string_view line, size_t max_count, float* out)
 {
-    size_t count = 0;
-    while (!line.empty() && count < max_count) {
-        TrimLeft(line);
-        auto [ptr, rc] = fast_float::from_chars(line.data(), line.data() + line.size(), *out);
-        if (rc != kSuccess) {
-            return std::make_pair(count, line);
+    size_t      count = 0;
+    const char* p     = line.data();
+    const char* end   = p + line.size();
+    while (p < end && count < max_count) {
+        p = SkipSpacesFast(p, end);
+        if (p >= end) {
+            break;
         }
-        auto num_parsed = static_cast<size_t>(ptr - line.data());
-        line.remove_prefix(num_parsed);
+        bool ok = false;
+        p       = ParseFastFloat(p, end, *out, ok);
+        if (RAPIDOBJ_UNLIKELY(!ok)) {
+            return std::make_pair(count, std::string_view(p, static_cast<size_t>(end - p)));
+        }
         ++count;
         ++out;
     }
-    return std::make_pair(count, line);
+    return std::make_pair(count, std::string_view(p, static_cast<size_t>(end - p)));
 }
 
 inline auto ParseXReals(std::string_view line, size_t max_count, Buffer<float>* out)
 {
-    size_t count = 0;
+    size_t      count = 0;
+    const char* p     = line.data();
+    const char* end   = p + line.size();
+    p                 = SkipSpacesFast(p, end);
+    if (p >= end) {
+        return std::make_pair(size_t{ 0 }, std::string_view(p, static_cast<size_t>(end - p)));
+    }
     out->ensure_enough_room_for(max_count);
-    while (!line.empty() && count < max_count) {
-        TrimLeft(line);
-        auto value     = float();
-        auto [ptr, rc] = fast_float::from_chars(line.data(), line.data() + line.size(), value);
-        if (rc != kSuccess) {
-            return std::make_pair(count, line);
+    while (p < end && count < max_count) {
+        p = SkipSpacesFast(p, end);
+        if (p >= end) {
+            break;
         }
-        auto num_parsed = static_cast<size_t>(ptr - line.data());
+        float value = 0.0f;
+        bool  ok    = false;
+        p           = ParseFastFloat(p, end, value, ok);
+        if (RAPIDOBJ_UNLIKELY(!ok)) {
+            return std::make_pair(count, std::string_view(p, static_cast<size_t>(end - p)));
+        }
         out->push_back(value);
-        line.remove_prefix(num_parsed);
         ++count;
     }
-    return std::make_pair(count, line);
+    return std::make_pair(count, std::string_view(p, static_cast<size_t>(end - p)));
 }
 
 inline auto ParseReal(std::string_view line, float* out1)
@@ -5519,27 +6607,22 @@ inline auto ParseReals(std::string_view line, float* out1, float* out2, float* o
 
 inline size_t ParseReals(std::string_view text, size_t max_count, float* out)
 {
-    auto count = size_t{};
+    size_t      count = 0;
+    const char* p     = SkipSpacesFast(text.data(), text.data() + text.size());
+    const char* end   = text.data() + text.size();
 
-    TrimLeft(text);
-
-    while (!text.empty() && count < max_count) {
-        auto [ptr, rc] = fast_float::from_chars(text.data(), text.data() + text.size(), *out);
-        if (rc != kSuccess) {
+    while (p < end && count < max_count) {
+        bool ok = false;
+        p       = ParseFastFloat(p, end, *out, ok);
+        if (RAPIDOBJ_UNLIKELY(!ok)) {
             return 0;
         }
-        auto num_parsed = static_cast<size_t>(ptr - text.data());
-        text.remove_prefix(num_parsed);
-
-        TrimLeft(text);
-
+        p = SkipSpacesFast(p, end);
         ++count;
         ++out;
     }
 
-    TrimLeft(text);
-
-    return text.empty() ? count : 0;
+    return p == end ? count : 0;
 }
 
 inline size_t ParseReals(std::string_view text, size_t max_count, Float3* out)
@@ -5549,30 +6632,25 @@ inline size_t ParseReals(std::string_view text, size_t max_count, Float3* out)
 
 inline size_t ParseReals(std::string_view text, size_t max_count, Buffer<float>* out)
 {
-    auto count = size_t{};
+    size_t      count = 0;
+    const char* end   = text.data() + text.size();
+    const char* p     = SkipSpacesFast(text.data(), end);
 
     out->ensure_enough_room_for(max_count);
 
-    TrimLeft(text);
-
-    while (!text.empty() && count < max_count) {
-        auto value     = float();
-        auto [ptr, rc] = fast_float::from_chars(text.data(), text.data() + text.size(), value);
-        if (rc != kSuccess) {
+    while (p < end && count < max_count) {
+        float value = 0.0f;
+        bool  ok    = false;
+        p           = ParseFastFloat(p, end, value, ok);
+        if (RAPIDOBJ_UNLIKELY(!ok)) {
             return 0;
         }
-        auto num_parsed = static_cast<size_t>(ptr - text.data());
         out->push_back(value);
-        text.remove_prefix(num_parsed);
-
-        TrimLeft(text);
-
+        p = SkipSpacesFast(p, end);
         ++count;
     }
 
-    TrimLeft(text);
-
-    return text.empty() ? count : 0;
+    return p == end ? count : 0;
 }
 
 inline auto ParseFace(
@@ -5588,115 +6666,100 @@ inline auto ParseFace(
 {
     using std::make_pair;
 
-    auto count = size_t{};
-    auto value = 0;
+    auto        count = size_t{};
+    int         value = 0;
+    const char* p     = text.data();
+    const char* end   = p + text.size();
 
     indices->ensure_enough_room_for(max_count);
     offset_flags->ensure_enough_room_for(max_count);
 
     while (count <= max_count) {
-        TrimLeft(text);
-
-        // exit if there is nothing left to process
-        if (text.empty()) {
+        p = SkipSpacesFast(p, end);
+        if (p >= end) {
             break;
         }
+
+        Index       idx{ 0, -1, -1 };
+        OffsetFlags flags = static_cast<OffsetFlags>(ApplyOffset::None);
 
         // parse position index
         {
-            auto [ptr, rc] = std::from_chars(text.data(), text.data() + text.size(), value);
-            if (rc != kSuccess) {
+            bool ok = false;
+            p       = ParseFastInt(p, end, value, ok);
+            if (RAPIDOBJ_UNLIKELY(!ok)) {
                 return make_pair(size_t{ 0 }, rapidobj_errc::ParseError);
             }
-            auto num_parsed = static_cast<size_t>(ptr - text.data());
-            text.remove_prefix(num_parsed);
-
-            offset_flags->push_back(static_cast<OffsetFlags>(ApplyOffset::None));
-            if (value > 0) {
+            if (RAPIDOBJ_LIKELY(value > 0)) {
                 --value;
             } else if (value < 0) {
                 value += static_cast<int>(position_count);
-                offset_flags->back() |= static_cast<OffsetFlags>(ApplyOffset::Position);
+                flags |= static_cast<OffsetFlags>(ApplyOffset::Position);
             } else {
                 return make_pair(size_t{ 0 }, rapidobj_errc::IndexOutOfBoundsError);
             }
-            if (permitted_flags & ApplyOffset::Position) {
-                indices->push_back({ value, -1, -1 });
-                ++count;
-            } else {
+            if (RAPIDOBJ_UNLIKELY(!(permitted_flags & ApplyOffset::Position))) {
                 return make_pair(size_t{ 0 }, rapidobj_errc::ParseError);
             }
-        }
-
-        // exit if there is nothing left to process
-        if (text.empty()) {
-            break;
+            idx.position_index = value;
+            ++count;
         }
 
         // Parse UV
-        if (text.front() == '/') {
-            text.remove_prefix(1);
-            if (text.empty()) {
+        if (p < end && *p == '/') {
+            ++p;
+            if (RAPIDOBJ_UNLIKELY(p >= end)) {
                 return make_pair(size_t{ 0 }, rapidobj_errc::ParseError);
             }
-            if (text.front() != '/') {
-                // parse texcoord index
-                auto [ptr, rc] = std::from_chars(text.data(), text.data() + text.size(), value);
-                if (rc != kSuccess) {
+            if (*p != '/') {
+                bool ok = false;
+                p       = ParseFastInt(p, end, value, ok);
+                if (RAPIDOBJ_UNLIKELY(!ok)) {
                     return make_pair(size_t{ 0 }, rapidobj_errc::ParseError);
                 }
-                auto num_parsed = static_cast<size_t>(ptr - text.data());
-                text.remove_prefix(num_parsed);
-
-                if (value > 0) {
+                if (RAPIDOBJ_LIKELY(value > 0)) {
                     --value;
                 } else if (value < 0) {
                     value += static_cast<int>(texcoord_count);
-                    offset_flags->back() |= static_cast<OffsetFlags>(ApplyOffset::Texcoord);
+                    flags |= static_cast<OffsetFlags>(ApplyOffset::Texcoord);
                 } else {
                     return make_pair(size_t{ 0 }, rapidobj_errc::IndexOutOfBoundsError);
                 }
-                if (permitted_flags & ApplyOffset::Texcoord) {
-                    indices->back().texcoord_index = value;
-                } else {
+                if (RAPIDOBJ_UNLIKELY(!(permitted_flags & ApplyOffset::Texcoord))) {
                     return make_pair(size_t{ 0 }, rapidobj_errc::ParseError);
                 }
+                idx.texcoord_index = value;
             }
-        }
-
-        // exit if there is nothing left to process
-        if (text.empty()) {
-            break;
         }
 
         // Parse Normal
-        if (text.front() == '/') {
-            text.remove_prefix(1);
-            if (text.empty()) {
+        if (p < end && *p == '/') {
+            ++p;
+            if (RAPIDOBJ_UNLIKELY(p >= end)) {
                 return make_pair(size_t{ 0 }, rapidobj_errc::ParseError);
             }
-
-            // parse normal index
-            auto [ptr, rc] = std::from_chars(text.data(), text.data() + text.size(), value);
-            if (rc != kSuccess) {
+            bool ok = false;
+            p       = ParseFastInt(p, end, value, ok);
+            if (RAPIDOBJ_UNLIKELY(!ok)) {
                 return make_pair(size_t{ 0 }, rapidobj_errc::ParseError);
             }
-            auto num_parsed = static_cast<size_t>(ptr - text.data());
-            text.remove_prefix(num_parsed);
-
-            if (value > 0) {
+            if (RAPIDOBJ_LIKELY(value > 0)) {
                 --value;
             } else if (value < 0) {
                 value += static_cast<int>(normal_count);
-                offset_flags->back() |= static_cast<OffsetFlags>(ApplyOffset::Normal);
+                flags |= static_cast<OffsetFlags>(ApplyOffset::Normal);
             } else {
                 return make_pair(size_t{ 0 }, rapidobj_errc::IndexOutOfBoundsError);
             }
-            if (permitted_flags & ApplyOffset::Normal) {
-                indices->back().normal_index = value;
-            } else {
+            if (RAPIDOBJ_UNLIKELY(!(permitted_flags & ApplyOffset::Normal))) {
                 return make_pair(size_t{ 0 }, rapidobj_errc::ParseError);
             }
+            idx.normal_index = value;
+        }
+
+        if (RAPIDOBJ_LIKELY(count <= max_count)) {
+            indices->push_back(idx);
+            offset_flags->push_back(flags);
         }
     }
 
@@ -6171,25 +7234,31 @@ inline auto ParseMaterialLibrary(SharedContext* context)
 
 inline void DispatchMergeTasks(const MergeTasks& tasks, std::shared_ptr<SharedContext> context)
 {
-    while (true) {
-        auto fetched_index = std::atomic_fetch_add(&context->merging.task_index, size_t(1));
+    const size_t total = tasks.size();
+    const size_t batch = total > 256 ? size_t(16) : size_t(1);
 
-        if (fetched_index >= tasks.size()) {
+    while (true) {
+        const size_t begin = context->merging.task_index.fetch_add(batch, std::memory_order_relaxed);
+        if (begin >= total) {
             break;
         }
+        const size_t end = std::min(begin + batch, total);
 
-        const auto& merge_task = tasks[fetched_index];
-
-        if (auto rc = std::visit([](const auto& task) { return task.Execute(); }, merge_task);
-            rc != rapidobj_errc::Success) {
-            std::lock_guard lock(context->merging.mutex);
-            if (context->merging.error == rapidobj_errc::Success) {
-                context->merging.error = rc;
+        for (size_t idx = begin; idx < end; ++idx) {
+            const auto& merge_task = tasks[idx];
+            if (auto rc = std::visit([](const auto& task) { return task.Execute(); }, merge_task);
+                RAPIDOBJ_UNLIKELY(rc != rapidobj_errc::Success)) {
+                std::lock_guard lock(context->merging.mutex);
+                if (context->merging.error == rapidobj_errc::Success) {
+                    context->merging.error = rc;
+                }
+                context->merging.task_index.store(total, std::memory_order_relaxed);
+                goto done;
             }
-            break;
         }
     }
 
+done:
     if (1 == std::atomic_fetch_sub(&context->merging.thread_count, size_t(1))) {
         context->merging.completed.set_value();
     }
@@ -6197,7 +7266,8 @@ inline void DispatchMergeTasks(const MergeTasks& tasks, std::shared_ptr<SharedCo
 
 inline void MergeSequential(MergeTasks* tasks, std::shared_ptr<SharedContext> context)
 {
-    DispatchMergeTasks(std::vector<MergeTask>(tasks->begin(), tasks->end()), context);
+    context->merging.thread_count = 1;
+    DispatchMergeTasks(*tasks, context);
 }
 
 inline void MergeParallel(MergeTasks* merge_tasks, std::shared_ptr<SharedContext> context)
@@ -6219,18 +7289,21 @@ inline void MergeParallel(MergeTasks* merge_tasks, std::shared_ptr<SharedContext
         }
     }
 
-    auto threads = std::vector<std::thread>{};
-    threads.reserve(context->thread.concurrency);
+    const size_t num_workers = std::min(context->thread.concurrency, std::max<size_t>(1, tasks.size()));
+    auto         threads     = std::vector<std::thread>{};
+    threads.reserve(num_workers > 0 ? num_workers - 1 : 0);
 
-    context->merging.thread_count = context->thread.concurrency;
+    context->merging.thread_count = num_workers;
 
-    for (size_t i = 0; i != context->thread.concurrency; ++i) {
-        threads.emplace_back(DispatchMergeTasks, tasks, context);
-        threads.back().detach();
+    for (size_t i = 1; i < num_workers; ++i) {
+        threads.emplace_back(DispatchMergeTasks, std::cref(tasks), context);
     }
 
-    // wait for merging to finish
-    context->merging.completed.get_future().wait();
+    DispatchMergeTasks(tasks, context);
+
+    for (auto& t : threads) {
+        t.join();
+    }
 }
 
 // Merge function helper structs
@@ -6454,12 +7527,13 @@ inline Result Merge(const std::vector<Chunk>& chunks, std::shared_ptr<SharedCont
         // allocate Shape
         shapes.push_back(Shape{
             std::move(shape.name),
-            Mesh{ Array<Index>(num_indices),
-                  Array<uint8_t>(num_faces),
-                  Array<int32_t>(num_material_ids),
-                  Array<uint32_t>(num_smoothing_ids) },
-            Lines{ Array<Index>(shape_info.line.index_array_size), Array<int32_t>(shape_info.line.segment_array_size) },
-            Points{ Array<Index>(shape_info.point.index_array_size) } });
+            Mesh{ AllocateFastArray<Index>(num_indices),
+                  AllocateFastArray<uint8_t>(num_faces),
+                  AllocateFastArray<int32_t>(num_material_ids),
+                  AllocateFastArray<uint32_t>(num_smoothing_ids) },
+            Lines{ AllocateFastArray<Index>(shape_info.line.index_array_size),
+                   AllocateFastArray<int32_t>(shape_info.line.segment_array_size) },
+            Points{ AllocateFastArray<Index>(shape_info.point.index_array_size) } });
 
         // compute tasks to construct shape mesh
         if (shape_info.mesh.index_array_size) {
@@ -6596,10 +7670,10 @@ inline Result Merge(const std::vector<Chunk>& chunks, std::shared_ptr<SharedCont
     auto attribute_size_color = has_vertex_colors ? attribute_size.position : size_t{};
 
     // allocate attribute arrays
-    auto attributes = Attributes{ { attribute_size.position },
-                                  { attribute_size.texcoord },
-                                  { attribute_size.normal },
-                                  { attribute_size_color } };
+    auto attributes = Attributes{ AllocateFastArray<float>(attribute_size.position),
+                                  AllocateFastArray<float>(attribute_size.texcoord),
+                                  AllocateFastArray<float>(attribute_size.normal),
+                                  AllocateFastArray<float>(attribute_size_color) };
 
     // compute tasks to construct attribute arrays
     auto positions_destination = attributes.positions.data();
@@ -6662,18 +7736,21 @@ inline Result Merge(const std::vector<Chunk>& chunks, std::shared_ptr<SharedCont
 inline auto ParsePosition(std::string_view line, Chunk* chunk)
 {
     auto [count, remainder] = ParseXReals(line, 3, &chunk->positions.buffer);
-    if (count < 3) {
+    if (RAPIDOBJ_UNLIKELY(count < 3)) {
         return rapidobj_errc::ParseError;
     }
     ++chunk->positions.count;
-    auto [count2, remainder2] = ParseXReals(remainder, 3, &chunk->colors.buffer);
-    if (count2 == 0) {
-        if (chunk->colors.buffer.size()) {
+    TrimLeft(remainder);
+    if (RAPIDOBJ_LIKELY(remainder.empty())) {
+        if (RAPIDOBJ_UNLIKELY(chunk->colors.buffer.size())) {
             chunk->colors.buffer.ensure_enough_room_for(3);
             chunk->colors.buffer.fill_n(3, 1.0f);
             ++chunk->colors.count;
         }
-    } else if (count2 == 3) {
+        return rapidobj_errc::Success;
+    }
+    auto [count2, remainder2] = ParseXReals(remainder, 3, &chunk->colors.buffer);
+    if (count2 == 3) {
         if ((chunk->colors.buffer.size() == 3) && (chunk->positions.buffer.size() > 3)) {
             size_t n = chunk->positions.buffer.size();
             float  b = chunk->colors.buffer.pop_back();
@@ -7142,6 +8219,1651 @@ inline void ParseFileParallel(sys::File* file, std::vector<Chunk>* chunks, std::
     context->parsing.completed.get_future().wait();
 }
 
+struct DirectShapeCursor final {
+    Index*    mesh_idx{};
+    uint8_t*  faces{};
+    int32_t*  mat_ids{};
+    uint32_t* smooth_ids{};
+    size_t    face_count{};
+    size_t    global_face_start{};
+    Index*    line_idx{};
+    int32_t*  line_seg{};
+    Index*    point_idx{};
+};
+
+struct DirectChunkInfo final {
+    size_t begin{};
+    size_t end{};
+    size_t line_count{};
+    size_t pos_count{};
+    size_t vt_count{};
+    size_t vn_count{};
+    size_t face_count{};
+    size_t mesh_idx_count{};
+    size_t line_seg_count{};
+    size_t line_idx_count{};
+    size_t point_idx_count{};
+    bool   has_colors{};
+    bool   has_negative_indices{};
+    bool   has_error{};
+
+    size_t pos_off{};
+    size_t vt_off{};
+    size_t vn_off{};
+    size_t face_off{};
+
+#if defined(_WIN32)
+    void*  win_view_base{};
+    size_t win_aligned_off{};
+#endif
+
+    std::vector<ShapeRecord>       shapes;
+    std::vector<MaterialRecord>    materials;
+    std::vector<SmoothingRecord>   smoothing;
+    std::vector<DirectShapeCursor> cursors;
+};
+
+inline size_t CountWhitespaceTokensFast(const char* p, const char* end) noexcept
+{
+    size_t count = 0;
+    while (p < end) {
+        while (p < end && (*p == ' ' || *p == '\t')) {
+            ++p;
+        }
+        if (p >= end) {
+            break;
+        }
+        ++count;
+        while (p < end && *p != ' ' && *p != '\t') {
+            ++p;
+        }
+    }
+    return count;
+}
+
+template <typename T>
+inline void FillIdsRangeFast(T* dst, const std::vector<FillSrc<T>>& src, size_t size, size_t start) noexcept
+{
+    if (size == 0 || src.size() < 2) {
+        return;
+    }
+    auto comp = [](const FillSrc<T>& entry, size_t offset) noexcept { return entry.offset < offset; };
+    auto it   = std::lower_bound(src.begin(), src.end(), start, comp);
+    if (it == src.end()) {
+        return;
+    }
+    auto index = static_cast<size_t>(it - src.begin());
+    if (src[index].offset != start && index > 0) {
+        --index;
+    }
+    while (size > 0 && index + 1 < src.size()) {
+        const size_t next_off = src[index + 1].offset;
+        const size_t count    = std::min(size, next_off - start);
+        std::fill_n(dst, count, src[index].id);
+        start += count;
+        dst += count;
+        size -= count;
+        ++index;
+    }
+}
+
+inline void ScanDirectChunkPass1Range(const char* p, const char* end, DirectChunkInfo* chunk, SharedContext* context)
+{
+    size_t line_count      = 0;
+    size_t pos_count       = 0;
+    size_t vt_count        = 0;
+    size_t vn_count        = 0;
+    size_t face_count      = 0;
+    size_t mesh_idx_count  = 0;
+    size_t line_seg_count  = 0;
+    size_t line_idx_count  = 0;
+    size_t point_idx_count = 0;
+    bool   has_colors      = false;
+    bool   has_neg         = false;
+
+    while (p < end) {
+        const char* line_start = p;
+        const char* s          = p;
+        if (RAPIDOBJ_UNLIKELY(*s == ' ' || *s == '\t')) {
+            s = SkipSpacesFast(s + 1, end);
+            if (s >= end) {
+                ++line_count;
+                break;
+            }
+        }
+        const char c = *s;
+        if (RAPIDOBJ_UNLIKELY(c == '\n')) {
+            ++line_count;
+            p = s + 1;
+            continue;
+        }
+        if (RAPIDOBJ_UNLIKELY(c == '\r')) {
+            ++line_count;
+            p = s + 1;
+            if (p < end && *p == '\n') {
+                ++p;
+            }
+            continue;
+        }
+
+        switch (c) {
+        case 'v': {
+            if (s + 1 < end && (s[1] == ' ' || s[1] == '\t')) {
+                ++pos_count;
+                const char* nl = nullptr;
+                if (RAPIDOBJ_LIKELY(!has_colors)) {
+                    size_t tok = 0;
+                    nl         = ScanTokensUntilNewlineFast(s + 2, end, tok);
+                    if (RAPIDOBJ_UNLIKELY(tok > 3)) {
+                        has_colors = true;
+                    }
+                } else {
+                    nl = FindNewlineFast(s + 2, end);
+                }
+                const char* line_end = nl ? nl : end;
+                if (RAPIDOBJ_UNLIKELY(static_cast<size_t>(line_end - line_start) > kMaxLineLength)) {
+                    chunk->has_error = true;
+                    return;
+                }
+                ++line_count;
+                p = nl ? (nl + 1) : end;
+                continue;
+            } else if (s + 2 < end && s[1] == 't' && (s[2] == ' ' || s[2] == '\t')) {
+                ++vt_count;
+                const char* nl       = FindNewlineFast(s + 3, end);
+                const char* line_end = nl ? nl : end;
+                if (RAPIDOBJ_UNLIKELY(static_cast<size_t>(line_end - line_start) > kMaxLineLength)) {
+                    chunk->has_error = true;
+                    return;
+                }
+                ++line_count;
+                p = nl ? (nl + 1) : end;
+                continue;
+            } else if (s + 2 < end && s[1] == 'n' && (s[2] == ' ' || s[2] == '\t')) {
+                ++vn_count;
+                const char* nl       = FindNewlineFast(s + 3, end);
+                const char* line_end = nl ? nl : end;
+                if (RAPIDOBJ_UNLIKELY(static_cast<size_t>(line_end - line_start) > kMaxLineLength)) {
+                    chunk->has_error = true;
+                    return;
+                }
+                ++line_count;
+                p = nl ? (nl + 1) : end;
+                continue;
+            } else {
+                chunk->has_error = true;
+                return;
+            }
+        }
+        case 'f': {
+            if (s + 1 < end && (s[1] == ' ' || s[1] == '\t')) {
+                size_t      cnt      = 0;
+                const char* nl       = ScanTokensUntilNewlineFast(s + 2, end, cnt, &has_neg);
+                const char* line_end = nl ? nl : end;
+                if (RAPIDOBJ_UNLIKELY(
+                        static_cast<size_t>(line_end - line_start) > kMaxLineLength || cnt < kMinVerticesInFace ||
+                        cnt > kMaxVerticesInFace)) {
+                    chunk->has_error = true;
+                    return;
+                }
+                mesh_idx_count += cnt;
+                ++face_count;
+                ++line_count;
+                p = nl ? (nl + 1) : end;
+                continue;
+            }
+            const char* nl       = FindNewlineFast(s + 1, end);
+            const char* line_end = nl ? nl : end;
+            if (RAPIDOBJ_UNLIKELY(static_cast<size_t>(line_end - line_start) > kMaxLineLength)) {
+                chunk->has_error = true;
+                return;
+            }
+            ++line_count;
+            p = nl ? (nl + 1) : end;
+            continue;
+        }
+        case '#': {
+            const char* nl       = FindNewlineFast(s + 1, end);
+            const char* line_end = nl ? nl : end;
+            if (RAPIDOBJ_UNLIKELY(static_cast<size_t>(line_end - line_start) > kMaxLineLength)) {
+                chunk->has_error = true;
+                return;
+            }
+            ++line_count;
+            p = nl ? (nl + 1) : end;
+            continue;
+        }
+        default: break;
+        }
+
+        const char* nl       = FindNewlineFast(s, end);
+        const char* line_end = nl ? nl : end;
+        const char* next_p   = nl ? (nl + 1) : end;
+        ++line_count;
+
+        if (RAPIDOBJ_UNLIKELY(static_cast<size_t>(line_end - line_start) > kMaxLineLength)) {
+            chunk->has_error = true;
+            return;
+        }
+        if (line_end > line_start && line_end[-1] == '\r') {
+            --line_end;
+        }
+
+        switch (c) {
+        case 'g':
+        case 'o': {
+            if (s + 1 < line_end && (s[1] == ' ' || s[1] == '\t')) {
+                auto name_sv = std::string_view(s + 2, static_cast<size_t>(line_end - (s + 2)));
+                Trim(name_sv);
+                ShapeRecord rec{};
+                rec.name                       = std::string(name_sv);
+                rec.mesh.index_buffer_start    = mesh_idx_count;
+                rec.mesh.face_buffer_start     = face_count;
+                rec.lines.index_buffer_start   = line_idx_count;
+                rec.lines.segment_buffer_start = line_seg_count;
+                rec.points.index_buffer_start  = point_idx_count;
+                chunk->shapes.push_back(std::move(rec));
+            } else {
+                chunk->has_error = true;
+                return;
+            }
+            break;
+        }
+        case 'm': {
+            auto line_sv = std::string_view(s, static_cast<size_t>(line_end - s));
+            if (StartsWith(line_sv, "mtllib ") || StartsWith(line_sv, "mtllib\t")) {
+                if (context->material.library) {
+                    line_sv.remove_prefix(7);
+                    Trim(line_sv);
+                    bool ambiguous = false;
+                    {
+                        std::lock_guard lock(context->material.mutex);
+                        if (context->material.library_name.empty()) {
+                            context->material.library_name = line_sv;
+                            context->material.parse_result =
+                                std::async(std::launch::async, ParseMaterialLibrary, context);
+                        } else if (context->material.library_name != line_sv) {
+                            ambiguous = true;
+                        }
+                    }
+                    if (ambiguous) {
+                        chunk->has_error = true;
+                        return;
+                    }
+                }
+            } else {
+                chunk->has_error = true;
+                return;
+            }
+            break;
+        }
+        case 'u': {
+            auto line_sv = std::string_view(s, static_cast<size_t>(line_end - s));
+            if (StartsWith(line_sv, "usemtl ") || StartsWith(line_sv, "usemtl\t")) {
+                if (context->material.library) {
+                    line_sv.remove_prefix(7);
+                    chunk->materials.push_back({ std::string(line_sv),
+                                                 std::string(line_start, static_cast<size_t>(line_end - line_start)),
+                                                 line_count,
+                                                 face_count });
+                }
+            } else {
+                chunk->has_error = true;
+                return;
+            }
+            break;
+        }
+        case 's': {
+            if (s + 1 < line_end && (s[1] == ' ' || s[1] == '\t')) {
+                auto line_sv = std::string_view(s + 2, static_cast<size_t>(line_end - (s + 2)));
+                Trim(line_sv);
+                if (line_sv.empty()) {
+                    chunk->has_error = true;
+                    return;
+                } else if (line_sv == "off") {
+                    chunk->smoothing.push_back({ 0, face_count });
+                } else {
+                    unsigned int value = 0U;
+                    auto [ptr, e]      = std::from_chars(line_sv.data(), line_sv.data() + line_sv.size(), value);
+                    if (e != kSuccess) {
+                        chunk->has_error = true;
+                        return;
+                    }
+                    chunk->smoothing.push_back({ value, face_count });
+                }
+            } else {
+                chunk->has_error = true;
+                return;
+            }
+            break;
+        }
+        case 'l': {
+            if (s + 1 < line_end && (s[1] == ' ' || s[1] == '\t')) {
+                const size_t cnt = CountWhitespaceTokensFast(s + 2, line_end);
+                if (RAPIDOBJ_UNLIKELY(cnt < kMinVerticesInLine || cnt > kMaxVerticesInLine)) {
+                    chunk->has_error = true;
+                    return;
+                }
+                line_idx_count += cnt;
+                ++line_seg_count;
+            }
+            break;
+        }
+        case 'p': {
+            if (s + 1 < line_end && (s[1] == ' ' || s[1] == '\t')) {
+                const size_t cnt = CountWhitespaceTokensFast(s + 2, line_end);
+                if (RAPIDOBJ_UNLIKELY(cnt < kMinVerticesInPoint || cnt > kMaxVerticesInPoint)) {
+                    chunk->has_error = true;
+                    return;
+                }
+                point_idx_count += cnt;
+            }
+            break;
+        }
+        default: {
+            chunk->has_error = true;
+            return;
+        }
+        }
+        p = next_p;
+    }
+
+    chunk->line_count           = line_count;
+    chunk->pos_count            = pos_count;
+    chunk->vt_count             = vt_count;
+    chunk->vn_count             = vn_count;
+    chunk->face_count           = face_count;
+    chunk->mesh_idx_count       = mesh_idx_count;
+    chunk->line_seg_count       = line_seg_count;
+    chunk->line_idx_count       = line_idx_count;
+    chunk->point_idx_count      = point_idx_count;
+    chunk->has_colors           = has_colors;
+    chunk->has_negative_indices = has_neg;
+}
+
+inline void ScanDirectChunkPass1(const char* data, DirectChunkInfo* chunk, SharedContext* context)
+{
+    ScanDirectChunkPass1Range(data + chunk->begin, data + chunk->end, chunk, context);
+}
+
+inline const char* ParseDirectTupleListUntilEol(
+    const char*  p,
+    const char*  end,
+    int          base_pos,
+    int          base_vt,
+    int          base_vn,
+    unsigned int max_pos,
+    unsigned int max_vt,
+    unsigned int max_vn,
+    OffsetFlags  permitted_flags,
+    Index*&      dst_idx,
+    size_t&      out_count,
+    bool&        out_ok) noexcept
+{
+    size_t count = 0;
+    Index* out   = dst_idx;
+
+    while (true) {
+        p = SkipSpacesFast(p, end);
+        if (p >= end) {
+            break;
+        }
+        if (*p == '\n') {
+            ++p;
+            break;
+        }
+        if (*p == '\r') {
+            ++p;
+            if (p < end && *p == '\n') {
+                ++p;
+            }
+            break;
+        }
+
+        int  val = 0;
+        bool ok  = false;
+        p        = ParseFastInt(p, end, val, ok);
+        if (RAPIDOBJ_UNLIKELY(!ok)) {
+            out_ok = false;
+            return p;
+        }
+        if (RAPIDOBJ_LIKELY(val > 0)) {
+            --val;
+        } else if (val < 0) {
+            val += base_pos;
+        } else {
+            out_ok = false;
+            return p;
+        }
+        if (RAPIDOBJ_UNLIKELY(static_cast<unsigned int>(val) >= max_pos)) {
+            out_ok = false;
+            return p;
+        }
+
+        int pi = val;
+        int ti = -1;
+        int ni = -1;
+
+        if (p < end && *p == '/') {
+            ++p;
+            if (RAPIDOBJ_UNLIKELY(p >= end || *p == '\r' || *p == '\n')) {
+                out_ok = false;
+                return p;
+            }
+            if (*p != '/') {
+                if (RAPIDOBJ_UNLIKELY(!(permitted_flags & ApplyOffset::Texcoord))) {
+                    out_ok = false;
+                    return p;
+                }
+                p = ParseFastInt(p, end, val, ok);
+                if (RAPIDOBJ_UNLIKELY(!ok)) {
+                    out_ok = false;
+                    return p;
+                }
+                if (RAPIDOBJ_LIKELY(val > 0)) {
+                    --val;
+                } else if (val < 0) {
+                    val += base_vt;
+                } else {
+                    out_ok = false;
+                    return p;
+                }
+                if (RAPIDOBJ_UNLIKELY(static_cast<unsigned int>(val) >= max_vt)) {
+                    out_ok = false;
+                    return p;
+                }
+                ti = val;
+            }
+            if (p < end && *p == '/') {
+                ++p;
+                if (RAPIDOBJ_UNLIKELY(p >= end || *p == '\r' || *p == '\n' || !(permitted_flags & ApplyOffset::Normal))) {
+                    out_ok = false;
+                    return p;
+                }
+                p = ParseFastInt(p, end, val, ok);
+                if (RAPIDOBJ_UNLIKELY(!ok)) {
+                    out_ok = false;
+                    return p;
+                }
+                if (RAPIDOBJ_LIKELY(val > 0)) {
+                    --val;
+                } else if (val < 0) {
+                    val += base_vn;
+                } else {
+                    out_ok = false;
+                    return p;
+                }
+                if (RAPIDOBJ_UNLIKELY(static_cast<unsigned int>(val) >= max_vn)) {
+                    out_ok = false;
+                    return p;
+                }
+                ni = val;
+            }
+        }
+
+        if (RAPIDOBJ_UNLIKELY(p < end && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n')) {
+            out_ok = false;
+            return p;
+        }
+
+        out->position_index = pi;
+        out->texcoord_index = ti;
+        out->normal_index   = ni;
+        ++out;
+        ++count;
+    }
+
+    dst_idx   = out;
+    out_count = count;
+    out_ok    = true;
+    return p;
+}
+
+inline const char* ParsePositiveFaceSentinel(
+    const char*  p,
+    const char*  safe_end,
+    const char*  end,
+    unsigned int max_pos,
+    unsigned int max_vt,
+    unsigned int max_vn,
+    Index*&      dst_idx,
+    size_t&      out_count,
+    bool&        out_ok) noexcept
+{
+    size_t count = 0;
+    Index* out   = dst_idx;
+
+    while (true) {
+        if (RAPIDOBJ_UNLIKELY(*p == ' ' || *p == '\t')) {
+            p = SkipSpacesSentinel(p + 1);
+        }
+        const char ch = *p;
+        if (ch == '\n') {
+            ++p;
+            break;
+        }
+        if (ch == '\r') {
+            ++p;
+            if (*p == '\n') {
+                ++p;
+            }
+            break;
+        }
+        if (RAPIDOBJ_UNLIKELY(p >= safe_end)) {
+            dst_idx = out;
+            size_t tail_cnt = 0;
+            p = ParseDirectTupleListUntilEol(
+                p,
+                end,
+                0,
+                0,
+                0,
+                max_pos,
+                max_vt,
+                max_vn,
+                static_cast<OffsetFlags>(ApplyOffset::All),
+                dst_idx,
+                tail_cnt,
+                out_ok);
+            out_count = count + tail_cnt;
+            return p;
+        }
+
+        const uint32_t pi = ParsePosIndexSentinel(p);
+        if (RAPIDOBJ_UNLIKELY(pi >= max_pos)) {
+            out_ok = false;
+            return p;
+        }
+
+        int ti = -1;
+        int ni = -1;
+
+        if (*p == '/') {
+            ++p;
+            if (*p != '/') {
+                const uint32_t v = ParsePosIndexSentinel(p);
+                if (RAPIDOBJ_UNLIKELY(v >= max_vt)) {
+                    out_ok = false;
+                    return p;
+                }
+                ti = static_cast<int>(v);
+            }
+            if (*p == '/') {
+                ++p;
+                const uint32_t v = ParsePosIndexSentinel(p);
+                if (RAPIDOBJ_UNLIKELY(v >= max_vn)) {
+                    out_ok = false;
+                    return p;
+                }
+                ni = static_cast<int>(v);
+            }
+        }
+
+        const char next_ch = *p;
+        if (RAPIDOBJ_LIKELY(next_ch == ' ')) {
+            ++p;
+        } else if (RAPIDOBJ_UNLIKELY(next_ch != '\n' && next_ch != '\r' && next_ch != '\t')) {
+            out_ok = false;
+            return p;
+        }
+
+        out->position_index = static_cast<int>(pi);
+        out->texcoord_index = ti;
+        out->normal_index   = ni;
+        ++out;
+        ++count;
+    }
+
+    dst_idx   = out;
+    out_count = count;
+    out_ok    = true;
+    return p;
+}
+
+inline void ParseDirectChunkPass2Range(
+    const char*                           p,
+    const char*                           end,
+    DirectChunkInfo*                      chunk,
+    Attributes*                           attributes,
+    size_t                                total_pos,
+    size_t                                total_vt,
+    size_t                                total_vn,
+    bool                                  global_has_colors,
+    const std::vector<FillSrc<int32_t>>*  material_src,
+    const std::vector<FillSrc<uint32_t>>* smoothing_src) noexcept
+{
+    const char* safe_end = (end > p + 64 && end[-1] == '\n') ? (end - 64) : p;
+
+    float* pos_dst = attributes->positions.data() + chunk->pos_off * 3;
+    float* col_dst = global_has_colors ? (attributes->colors.data() + chunk->pos_off * 3) : nullptr;
+    float* vt_dst  = attributes->texcoords.data() + chunk->vt_off * 2;
+    float* vn_dst  = attributes->normals.data() + chunk->vn_off * 3;
+
+    int local_pos = static_cast<int>(chunk->pos_off);
+    int local_vt  = static_cast<int>(chunk->vt_off);
+    int local_vn  = static_cast<int>(chunk->vn_off);
+
+    const unsigned int max_pos        = static_cast<unsigned int>(total_pos);
+    const unsigned int max_vt         = static_cast<unsigned int>(total_vt);
+    const unsigned int max_vn         = static_cast<unsigned int>(total_vn);
+    const bool         pos_only_faces = !chunk->has_negative_indices;
+
+    size_t            seg = 0;
+    DirectShapeCursor cur = chunk->cursors.empty() ? DirectShapeCursor{} : chunk->cursors[0];
+
+    auto consume_eol = [](const char*& ptr, const char* lim) noexcept -> bool {
+        ptr = SkipSpacesFast(ptr, lim);
+        if (ptr >= lim) {
+            return true;
+        }
+        if (*ptr == '\n') {
+            ++ptr;
+            return true;
+        }
+        if (*ptr == '\r') {
+            ++ptr;
+            if (ptr < lim && *ptr == '\n') {
+                ++ptr;
+            }
+            return true;
+        }
+        return false;
+    };
+
+    auto consume_eol_sentinel = [](const char*& ptr) noexcept -> bool {
+        if (RAPIDOBJ_UNLIKELY(*ptr == ' ' || *ptr == '\t')) {
+            ptr = SkipSpacesSentinel(ptr + 1);
+        }
+        if (*ptr == '\n') {
+            ++ptr;
+            return true;
+        }
+        if (*ptr == '\r') {
+            ++ptr;
+            if (*ptr == '\n') {
+                ++ptr;
+            }
+            return true;
+        }
+        return false;
+    };
+
+    while (p < end) {
+        if (RAPIDOBJ_UNLIKELY(*p == ' ' || *p == '\t')) {
+            p = SkipSpacesFast(p + 1, end);
+            if (p >= end) {
+                break;
+            }
+        }
+        const char c = *p;
+        if (RAPIDOBJ_UNLIKELY(c == '\n')) {
+            ++p;
+            continue;
+        }
+        if (RAPIDOBJ_UNLIKELY(c == '\r')) {
+            ++p;
+            if (p < end && *p == '\n') {
+                ++p;
+            }
+            continue;
+        }
+
+        const bool in_sentinel = (p < safe_end);
+
+        switch (c) {
+        case 'v': {
+            if (p + 1 < end && (p[1] == ' ' || p[1] == '\t')) {
+                p += 2;
+                bool  ok = false;
+                float x  = 0.0f;
+                float y  = 0.0f;
+                float z  = 0.0f;
+                if (RAPIDOBJ_LIKELY(in_sentinel && col_dst == nullptr)) {
+                    if (RAPIDOBJ_UNLIKELY(*p == ' ' || *p == '\t')) {
+                        p = SkipSpacesSentinel(p + 1);
+                    }
+                    p = ParseFastFloatSentinel(p, end, x, ok);
+                    if (RAPIDOBJ_UNLIKELY(!ok)) {
+                        chunk->has_error = true;
+                        return;
+                    }
+                    if (RAPIDOBJ_LIKELY(*p == ' ')) {
+                        ++p;
+                    }
+                    if (RAPIDOBJ_UNLIKELY(*p == ' ' || *p == '\t')) {
+                        p = SkipSpacesSentinel(p + 1);
+                    }
+                    p = ParseFastFloatSentinel(p, end, y, ok);
+                    if (RAPIDOBJ_UNLIKELY(!ok)) {
+                        chunk->has_error = true;
+                        return;
+                    }
+                    if (RAPIDOBJ_LIKELY(*p == ' ')) {
+                        ++p;
+                    }
+                    if (RAPIDOBJ_UNLIKELY(*p == ' ' || *p == '\t')) {
+                        p = SkipSpacesSentinel(p + 1);
+                    }
+                    p = (p < safe_end) ? ParseFastFloatSentinel(p, end, z, ok) : ParseFastFloat(p, end, z, ok);
+                    if (RAPIDOBJ_UNLIKELY(!ok || !consume_eol_sentinel(p))) {
+                        chunk->has_error = true;
+                        return;
+                    }
+                    pos_dst[0] = x;
+                    pos_dst[1] = y;
+                    pos_dst[2] = z;
+                    pos_dst += 3;
+                    ++local_pos;
+                } else {
+                    p = SkipSpacesFast(p, end);
+                    p = ParseFastFloat(p, end, x, ok);
+                    if (RAPIDOBJ_UNLIKELY(!ok)) {
+                        chunk->has_error = true;
+                        return;
+                    }
+                    p = SkipSpacesFast(p, end);
+                    p = ParseFastFloat(p, end, y, ok);
+                    if (RAPIDOBJ_UNLIKELY(!ok)) {
+                        chunk->has_error = true;
+                        return;
+                    }
+                    p = SkipSpacesFast(p, end);
+                    p = ParseFastFloat(p, end, z, ok);
+                    if (RAPIDOBJ_UNLIKELY(!ok)) {
+                        chunk->has_error = true;
+                        return;
+                    }
+
+                    pos_dst[0] = x;
+                    pos_dst[1] = y;
+                    pos_dst[2] = z;
+                    pos_dst += 3;
+                    ++local_pos;
+
+                    if (RAPIDOBJ_LIKELY(consume_eol(p, end))) {
+                        if (RAPIDOBJ_UNLIKELY(col_dst != nullptr)) {
+                            col_dst[0] = 1.0f;
+                            col_dst[1] = 1.0f;
+                            col_dst[2] = 1.0f;
+                            col_dst += 3;
+                        }
+                    } else if (col_dst != nullptr) {
+                        float r = 0.0f;
+                        float g = 0.0f;
+                        float b = 0.0f;
+                        p       = ParseFastFloat(p, end, r, ok);
+                        if (RAPIDOBJ_UNLIKELY(!ok)) {
+                            chunk->has_error = true;
+                            return;
+                        }
+                        p = SkipSpacesFast(p, end);
+                        p = ParseFastFloat(p, end, g, ok);
+                        if (RAPIDOBJ_UNLIKELY(!ok)) {
+                            chunk->has_error = true;
+                            return;
+                        }
+                        p = SkipSpacesFast(p, end);
+                        p = ParseFastFloat(p, end, b, ok);
+                        if (RAPIDOBJ_UNLIKELY(!ok || !consume_eol(p, end))) {
+                            chunk->has_error = true;
+                            return;
+                        }
+                        col_dst[0] = r;
+                        col_dst[1] = g;
+                        col_dst[2] = b;
+                        col_dst += 3;
+                    } else {
+                        chunk->has_error = true;
+                        return;
+                    }
+                }
+            } else if (p + 2 < end && p[1] == 't' && (p[2] == ' ' || p[2] == '\t')) {
+                p += 3;
+                bool  ok = false;
+                float u  = 0.0f;
+                float v  = 0.0f;
+                if (RAPIDOBJ_LIKELY(in_sentinel)) {
+                    if (RAPIDOBJ_UNLIKELY(*p == ' ' || *p == '\t')) {
+                        p = SkipSpacesSentinel(p + 1);
+                    }
+                    p = ParseFastFloatSentinel(p, end, u, ok);
+                    if (RAPIDOBJ_UNLIKELY(!ok)) {
+                        chunk->has_error = true;
+                        return;
+                    }
+                    if (RAPIDOBJ_LIKELY(*p == ' ')) {
+                        ++p;
+                    }
+                    if (RAPIDOBJ_UNLIKELY(*p == ' ' || *p == '\t')) {
+                        p = SkipSpacesSentinel(p + 1);
+                    }
+                    p = (p < safe_end) ? ParseFastFloatSentinel(p, end, v, ok) : ParseFastFloat(p, end, v, ok);
+                    if (RAPIDOBJ_UNLIKELY(!ok)) {
+                        chunk->has_error = true;
+                        return;
+                    }
+                    if (RAPIDOBJ_UNLIKELY(!consume_eol_sentinel(p))) {
+                        float w = 0.0f;
+                        p       = ParseFastFloat(p, end, w, ok);
+                        if (!ok || !consume_eol(p, end)) {
+                            chunk->has_error = true;
+                            return;
+                        }
+                    }
+                } else {
+                    p = SkipSpacesFast(p, end);
+                    p = ParseFastFloat(p, end, u, ok);
+                    if (RAPIDOBJ_UNLIKELY(!ok)) {
+                        chunk->has_error = true;
+                        return;
+                    }
+                    p = SkipSpacesFast(p, end);
+                    p = ParseFastFloat(p, end, v, ok);
+                    if (RAPIDOBJ_UNLIKELY(!ok)) {
+                        chunk->has_error = true;
+                        return;
+                    }
+                    if (RAPIDOBJ_UNLIKELY(!consume_eol(p, end))) {
+                        float w = 0.0f;
+                        p       = ParseFastFloat(p, end, w, ok);
+                        if (!ok || !consume_eol(p, end)) {
+                            chunk->has_error = true;
+                            return;
+                        }
+                    }
+                }
+                vt_dst[0] = u;
+                vt_dst[1] = v;
+                vt_dst += 2;
+                ++local_vt;
+            } else if (p + 2 < end && p[1] == 'n' && (p[2] == ' ' || p[2] == '\t')) {
+                p += 3;
+                bool  ok = false;
+                float x  = 0.0f;
+                float y  = 0.0f;
+                float z  = 0.0f;
+                if (RAPIDOBJ_LIKELY(in_sentinel)) {
+                    if (RAPIDOBJ_UNLIKELY(*p == ' ' || *p == '\t')) {
+                        p = SkipSpacesSentinel(p + 1);
+                    }
+                    p = ParseFastFloatSentinel(p, end, x, ok);
+                    if (RAPIDOBJ_UNLIKELY(!ok)) {
+                        chunk->has_error = true;
+                        return;
+                    }
+                    if (RAPIDOBJ_LIKELY(*p == ' ')) {
+                        ++p;
+                    }
+                    if (RAPIDOBJ_UNLIKELY(*p == ' ' || *p == '\t')) {
+                        p = SkipSpacesSentinel(p + 1);
+                    }
+                    p = ParseFastFloatSentinel(p, end, y, ok);
+                    if (RAPIDOBJ_UNLIKELY(!ok)) {
+                        chunk->has_error = true;
+                        return;
+                    }
+                    if (RAPIDOBJ_LIKELY(*p == ' ')) {
+                        ++p;
+                    }
+                    if (RAPIDOBJ_UNLIKELY(*p == ' ' || *p == '\t')) {
+                        p = SkipSpacesSentinel(p + 1);
+                    }
+                    p = (p < safe_end) ? ParseFastFloatSentinel(p, end, z, ok) : ParseFastFloat(p, end, z, ok);
+                    if (RAPIDOBJ_UNLIKELY(!ok || !consume_eol_sentinel(p))) {
+                        chunk->has_error = true;
+                        return;
+                    }
+                } else {
+                    p = SkipSpacesFast(p, end);
+                    p = ParseFastFloat(p, end, x, ok);
+                    if (RAPIDOBJ_UNLIKELY(!ok)) {
+                        chunk->has_error = true;
+                        return;
+                    }
+                    p = SkipSpacesFast(p, end);
+                    p = ParseFastFloat(p, end, y, ok);
+                    if (RAPIDOBJ_UNLIKELY(!ok)) {
+                        chunk->has_error = true;
+                        return;
+                    }
+                    p = SkipSpacesFast(p, end);
+                    p = ParseFastFloat(p, end, z, ok);
+                    if (RAPIDOBJ_UNLIKELY(!ok || !consume_eol(p, end))) {
+                        chunk->has_error = true;
+                        return;
+                    }
+                }
+                vn_dst[0] = x;
+                vn_dst[1] = y;
+                vn_dst[2] = z;
+                vn_dst += 3;
+                ++local_vn;
+            } else {
+                chunk->has_error = true;
+                return;
+            }
+            break;
+        }
+        case 'f': {
+            if (p + 1 < end && (p[1] == ' ' || p[1] == '\t')) {
+                size_t cnt = 0;
+                bool   ok  = false;
+                if (RAPIDOBJ_LIKELY(pos_only_faces && in_sentinel)) {
+                    p = ParsePositiveFaceSentinel(p + 2, safe_end, end, max_pos, max_vt, max_vn, cur.mesh_idx, cnt, ok);
+                } else {
+                    p = ParseDirectTupleListUntilEol(
+                        p + 2,
+                        end,
+                        local_pos,
+                        local_vt,
+                        local_vn,
+                        max_pos,
+                        max_vt,
+                        max_vn,
+                        static_cast<OffsetFlags>(ApplyOffset::All),
+                        cur.mesh_idx,
+                        cnt,
+                        ok);
+                }
+                if (RAPIDOBJ_UNLIKELY(!ok)) {
+                    chunk->has_error = true;
+                    return;
+                }
+                *cur.faces++ = static_cast<uint8_t>(cnt);
+            } else {
+                const char* nl = FindNewlineFast(p + 1, end);
+                p              = nl ? (nl + 1) : end;
+            }
+            break;
+        }
+        case 'g':
+        case 'o': {
+            const char* nl = FindNewlineFast(p + 1, end);
+            p              = nl ? (nl + 1) : end;
+            ++seg;
+            if (seg < chunk->cursors.size()) {
+                cur = chunk->cursors[seg];
+            }
+            break;
+        }
+        case 'l': {
+            if (p + 1 < end && (p[1] == ' ' || p[1] == '\t')) {
+                size_t cnt = 0;
+                bool   ok  = false;
+                p          = ParseDirectTupleListUntilEol(
+                    p + 2,
+                    end,
+                    local_pos,
+                    local_vt,
+                    local_vn,
+                    max_pos,
+                    max_vt,
+                    max_vn,
+                    static_cast<OffsetFlags>(ApplyOffset::Position | ApplyOffset::Texcoord),
+                    cur.line_idx,
+                    cnt,
+                    ok);
+                if (RAPIDOBJ_UNLIKELY(!ok)) {
+                    chunk->has_error = true;
+                    return;
+                }
+                *cur.line_seg++ = static_cast<int32_t>(static_cast<unsigned char>(cnt));
+            } else {
+                const char* nl = FindNewlineFast(p + 1, end);
+                p              = nl ? (nl + 1) : end;
+            }
+            break;
+        }
+        case 'p': {
+            if (p + 1 < end && (p[1] == ' ' || p[1] == '\t')) {
+                size_t cnt = 0;
+                bool   ok  = false;
+                p          = ParseDirectTupleListUntilEol(
+                    p + 2,
+                    end,
+                    local_pos,
+                    local_vt,
+                    local_vn,
+                    max_pos,
+                    max_vt,
+                    max_vn,
+                    static_cast<OffsetFlags>(ApplyOffset::Position),
+                    cur.point_idx,
+                    cnt,
+                    ok);
+                if (RAPIDOBJ_UNLIKELY(!ok)) {
+                    chunk->has_error = true;
+                    return;
+                }
+            } else {
+                const char* nl = FindNewlineFast(p + 1, end);
+                p              = nl ? (nl + 1) : end;
+            }
+            break;
+        }
+        default: {
+            const char* nl = FindNewlineFast(p + 1, end);
+            p              = nl ? (nl + 1) : end;
+            break;
+        }
+        }
+    }
+
+    for (const auto& c : chunk->cursors) {
+        if (c.face_count > 0) {
+            if (c.mat_ids != nullptr && material_src != nullptr) {
+                FillIdsRangeFast(c.mat_ids, *material_src, c.face_count, c.global_face_start);
+            }
+            if (c.smooth_ids != nullptr && smoothing_src != nullptr) {
+                FillIdsRangeFast(c.smooth_ids, *smoothing_src, c.face_count, c.global_face_start);
+            }
+        }
+    }
+}
+
+inline void ParseDirectChunkPass2(
+    const char*                           data,
+    DirectChunkInfo*                      chunk,
+    Attributes*                           attributes,
+    size_t                                total_pos,
+    size_t                                total_vt,
+    size_t                                total_vn,
+    bool                                  global_has_colors,
+    const std::vector<FillSrc<int32_t>>*  material_src,
+    const std::vector<FillSrc<uint32_t>>* smoothing_src) noexcept
+{
+    ParseDirectChunkPass2Range(
+        data + chunk->begin,
+        data + chunk->end,
+        chunk,
+        attributes,
+        total_pos,
+        total_vt,
+        total_vn,
+        global_has_colors,
+        material_src,
+        smoothing_src);
+}
+
+inline bool TryParseBufferTwoPass(
+    const char*            data,
+    size_t                 file_size,
+    const sys::MappedFile* mapped_for_evict,
+    bool                   evict_pages,
+    SharedContext*         context,
+    Result*                out_result
+#if defined(_WIN32)
+    ,
+    HANDLE win_mapping = nullptr
+#endif
+)
+{
+    if (file_size == 0) {
+        *out_result = Result{};
+        return true;
+    }
+
+    const size_t hw_threads = GetHardwareConcurrency();
+    const size_t num_threads =
+        (file_size <= kSingleThreadCutoff)
+            ? size_t(1)
+            : std::min(hw_threads, std::max<size_t>(1, file_size / (512_KiB)));
+
+    size_t target_chunks = 1;
+    if (num_threads > 1) {
+#if defined(_WIN32)
+        if (win_mapping != nullptr) {
+            target_chunks = std::max(num_threads * 2, file_size / (12_MiB));
+            target_chunks = std::min(target_chunks, size_t(192));
+        } else {
+            target_chunks = std::max(num_threads * 4, file_size / (4_MiB));
+            target_chunks = std::min(target_chunks, std::max(num_threads * 8, size_t(256)));
+        }
+#else
+        target_chunks = std::max(num_threads * 4, file_size / (4_MiB));
+        target_chunks = std::min(target_chunks, std::max(num_threads * 8, size_t(256)));
+#endif
+    }
+
+#if defined(_WIN32)
+    size_t win_gran = 65536;
+    if (win_mapping != nullptr) {
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        win_gran = si.dwAllocationGranularity ? static_cast<size_t>(si.dwAllocationGranularity) : size_t(65536);
+    }
+#endif
+
+    std::vector<DirectChunkInfo> chunks;
+    chunks.reserve(target_chunks);
+
+#if defined(_WIN32)
+    struct WinChunkGuard {
+        std::vector<DirectChunkInfo>* list{};
+        ~WinChunkGuard() noexcept
+        {
+            if (list != nullptr) {
+                for (auto& ch : *list) {
+                    if (ch.win_view_base != nullptr) {
+                        UnmapViewOfFile(ch.win_view_base);
+                        ch.win_view_base = nullptr;
+                    }
+                }
+            }
+        }
+    } win_guard{ win_mapping != nullptr ? &chunks : nullptr };
+#endif
+
+    if (target_chunks == 1) {
+        DirectChunkInfo ch{};
+        ch.begin = 0;
+        ch.end   = file_size;
+        chunks.push_back(std::move(ch));
+    } else {
+        size_t prev_off = 0;
+        for (size_t i = 1; i < target_chunks; ++i) {
+            const size_t approx = (i * file_size) / target_chunks;
+            if (approx <= prev_off) {
+                continue;
+            }
+            const size_t scan_lim = std::min(file_size, approx + kMaxLineLength + 1);
+            size_t       next_off = 0;
+            bool         found_nl = false;
+#if defined(_WIN32)
+            if (win_mapping != nullptr) {
+                const size_t aligned = approx & ~(win_gran - 1);
+                const size_t vlen    = scan_lim - aligned;
+                void*        vp      = MapViewOfFile(
+                    win_mapping,
+                    FILE_MAP_READ,
+                    static_cast<DWORD>(aligned >> 32),
+                    static_cast<DWORD>(aligned & 0xFFFFFFFFu),
+                    vlen);
+                if (vp == nullptr) {
+                    return false;
+                }
+                const char* base = static_cast<const char*>(vp);
+                const char* nl   = FindNewlineFast(base + (approx - aligned), base + vlen);
+                if (nl != nullptr) {
+                    next_off = aligned + static_cast<size_t>(nl - base) + 1;
+                    found_nl = true;
+                }
+                UnmapViewOfFile(vp);
+            } else
+#endif
+            {
+                const char* nl = FindNewlineFast(data + approx, data + scan_lim);
+                if (nl != nullptr) {
+                    next_off = static_cast<size_t>(nl - data) + 1;
+                    found_nl = true;
+                }
+            }
+            if (!found_nl) {
+                if (scan_lim == file_size) {
+                    break;
+                }
+                return false; // LineTooLongError -> let exact 1-pass report it
+            }
+            if (next_off > prev_off) {
+                DirectChunkInfo ch{};
+                ch.begin = prev_off;
+                ch.end   = next_off;
+                chunks.push_back(std::move(ch));
+                prev_off = next_off;
+            }
+            if (prev_off >= file_size) {
+                break;
+            }
+        }
+        if (prev_off < file_size) {
+            DirectChunkInfo ch{};
+            ch.begin = prev_off;
+            ch.end   = file_size;
+            chunks.push_back(std::move(ch));
+        }
+    }
+
+    const size_t num_chunks = chunks.size();
+    const size_t workers    = std::min(num_threads, num_chunks);
+
+    // Phase-synchronized scoped worker team (reused across Pass 1 and Pass 2)
+    std::atomic<size_t> next_p1{ 0 };
+    std::atomic<size_t> next_p2{ 0 };
+    std::atomic<size_t> p1_done_count{ 0 };
+    std::mutex          phase_mtx;
+    std::condition_variable phase_cv;
+    int                 phase_cmd = 0; // 0 = wait, 1 = run pass2, -1 = abort
+
+    Attributes                   attributes;
+    Shapes                       shapes;
+    size_t                       total_pos         = 0;
+    size_t                       total_vt          = 0;
+    size_t                       total_vn          = 0;
+    bool                         global_has_colors = false;
+    std::vector<FillSrc<int32_t>>  material_src;
+    std::vector<FillSrc<uint32_t>> smoothing_src;
+
+    auto run_pass1 = [&]() {
+        while (true) {
+            const size_t idx = next_p1.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= num_chunks) {
+                break;
+            }
+#if defined(_WIN32)
+            if (win_mapping != nullptr) {
+                auto&        ch      = chunks[idx];
+                const size_t aligned = ch.begin & ~(win_gran - 1);
+                const size_t vlen    = ch.end - aligned;
+                void*        vp      = MapViewOfFile(
+                    win_mapping,
+                    FILE_MAP_READ,
+                    static_cast<DWORD>(aligned >> 32),
+                    static_cast<DWORD>(aligned & 0xFFFFFFFFu),
+                    vlen);
+                if (vp == nullptr) {
+                    ch.has_error = true;
+                    continue;
+                }
+                const char* base = static_cast<const char*>(vp);
+                ScanDirectChunkPass1Range(base + (ch.begin - aligned), base + vlen, &ch, context);
+                if (evict_pages) {
+                    UnmapViewOfFile(vp);
+                } else {
+                    ch.win_view_base   = vp;
+                    ch.win_aligned_off = aligned;
+                }
+                continue;
+            }
+#endif
+            ScanDirectChunkPass1Range(data + chunks[idx].begin, data + chunks[idx].end, &chunks[idx], context);
+        }
+    };
+
+    auto run_pass2 = [&]() {
+        const auto* mat_ptr = material_src.empty() ? nullptr : &material_src;
+        const auto* sm_ptr  = smoothing_src.empty() ? nullptr : &smoothing_src;
+        while (true) {
+            const size_t idx = next_p2.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= num_chunks) {
+                break;
+            }
+#if defined(_WIN32)
+            if (win_mapping != nullptr) {
+                auto& ch      = chunks[idx];
+                void* vp      = ch.win_view_base;
+                size_t aligned = ch.win_aligned_off;
+                if (vp == nullptr) {
+                    aligned = ch.begin & ~(win_gran - 1);
+                    const size_t vlen = ch.end - aligned;
+                    vp = MapViewOfFile(
+                        win_mapping,
+                        FILE_MAP_READ,
+                        static_cast<DWORD>(aligned >> 32),
+                        static_cast<DWORD>(aligned & 0xFFFFFFFFu),
+                        vlen);
+                    if (vp == nullptr) {
+                        ch.has_error = true;
+                        continue;
+                    }
+                }
+                const char* base = static_cast<const char*>(vp);
+                ParseDirectChunkPass2Range(
+                    base + (ch.begin - aligned),
+                    base + (ch.end - aligned),
+                    &ch,
+                    &attributes,
+                    total_pos,
+                    total_vt,
+                    total_vn,
+                    global_has_colors,
+                    mat_ptr,
+                    sm_ptr);
+                UnmapViewOfFile(vp);
+                ch.win_view_base = nullptr;
+                continue;
+            }
+#endif
+            ParseDirectChunkPass2Range(
+                data + chunks[idx].begin,
+                data + chunks[idx].end,
+                &chunks[idx],
+                &attributes,
+                total_pos,
+                total_vt,
+                total_vn,
+                global_has_colors,
+                mat_ptr,
+                sm_ptr);
+            if (evict_pages && mapped_for_evict != nullptr) {
+                mapped_for_evict->AdviseDontNeed(chunks[idx].begin, chunks[idx].end - chunks[idx].begin);
+            }
+        }
+    };
+
+    std::vector<std::thread> threads;
+    if (workers > 1) {
+        threads.reserve(workers - 1);
+        for (size_t t = 1; t < workers; ++t) {
+            threads.emplace_back([&]() {
+                run_pass1();
+                if (p1_done_count.fetch_add(1, std::memory_order_acq_rel) + 1 == workers) {
+                    std::lock_guard lk(phase_mtx);
+                    phase_cv.notify_all();
+                }
+                {
+                    std::unique_lock lk(phase_mtx);
+                    phase_cv.wait(lk, [&]() { return phase_cmd != 0; });
+                }
+                if (phase_cmd == 1) {
+                    run_pass2();
+                }
+            });
+        }
+    }
+
+    auto abort_workers = [&]() {
+        if (!threads.empty()) {
+            {
+                std::lock_guard lk(phase_mtx);
+                phase_cmd = -1;
+            }
+            phase_cv.notify_all();
+            for (auto& th : threads) {
+                th.join();
+            }
+            threads.clear();
+        }
+    };
+
+    // Main thread participates in Pass 1
+    run_pass1();
+    if (workers > 1) {
+        if (p1_done_count.fetch_add(1, std::memory_order_acq_rel) + 1 < workers) {
+            std::unique_lock lk(phase_mtx);
+            phase_cv.wait(lk, [&]() { return p1_done_count.load(std::memory_order_acquire) == workers; });
+        }
+    }
+
+    // Check Pass 1 errors
+    for (const auto& ch : chunks) {
+        if (RAPIDOBJ_UNLIKELY(ch.has_error)) {
+            abort_workers();
+            return false;
+        }
+    }
+
+    // Prefix sums & metadata aggregation
+    size_t total_faces     = 0;
+    size_t total_shapes    = 0;
+    size_t total_mat_recs  = 0;
+    size_t total_sm_recs   = 0;
+    for (auto& ch : chunks) {
+        ch.pos_off  = total_pos;
+        ch.vt_off   = total_vt;
+        ch.vn_off   = total_vn;
+        ch.face_off = total_faces;
+        total_pos += ch.pos_count;
+        total_vt += ch.vt_count;
+        total_vn += ch.vn_count;
+        total_faces += ch.face_count;
+        total_shapes += ch.shapes.size();
+        total_mat_recs += ch.materials.size();
+        total_sm_recs += ch.smoothing.size();
+        global_has_colors |= ch.has_colors;
+    }
+
+    // Material resolution
+    auto parsed_materials = ParseMaterialsResult{};
+    if (context->material.parse_result.valid()) {
+        parsed_materials = context->material.parse_result.get();
+        if (parsed_materials.error.code) {
+            if (context->material.library->Policy() == Load::Optional) {
+                parsed_materials = {};
+                int id           = 0;
+                for (const auto& ch : chunks) {
+                    for (const MaterialRecord& record : ch.materials) {
+                        auto [it, emplaced] = parsed_materials.material_map.try_emplace(std::string(record.name), id);
+                        id += emplaced ? 1 : 0;
+                    }
+                }
+            } else {
+                abort_workers();
+                *out_result = Result{ Attributes{}, Shapes{}, Materials{}, { parsed_materials.error.code } };
+                return true;
+            }
+        }
+    }
+
+    if (context->material.library) {
+        material_src.reserve(total_mat_recs + 2);
+        material_src.push_back({ -1, 0 });
+        for (size_t i = 0; i < num_chunks; ++i) {
+            for (const MaterialRecord& record : chunks[i].materials) {
+                const size_t g_off = record.face_buffer_start + chunks[i].face_off;
+                if (!material_src.empty() && g_off == material_src.back().offset) {
+                    material_src.pop_back();
+                }
+                auto it = parsed_materials.material_map.find(record.name);
+                if (it != parsed_materials.material_map.end()) {
+                    material_src.push_back({ it->second, g_off });
+                } else {
+                    auto line_num = record.line_num;
+                    for (size_t j = 0; j < i; ++j) {
+                        line_num += chunks[j].line_count;
+                    }
+                    abort_workers();
+                    *out_result = Result{ Attributes{},
+                                          Shapes{},
+                                          Materials{},
+                                          Error{ rapidobj_errc::MaterialNotFoundError, record.line, line_num } };
+                    return true;
+                }
+            }
+        }
+        material_src.push_back({ -1, total_faces });
+    }
+
+    smoothing_src.reserve(total_sm_recs + 2);
+    smoothing_src.push_back({ 0, 0 });
+    for (size_t i = 0; i < num_chunks; ++i) {
+        for (const SmoothingRecord& record : chunks[i].smoothing) {
+            const size_t g_off = record.face_buffer_start + chunks[i].face_off;
+            if (!smoothing_src.empty() && g_off == smoothing_src.back().offset) {
+                smoothing_src.pop_back();
+            }
+            smoothing_src.push_back({ record.group_id, g_off });
+        }
+    }
+    smoothing_src.push_back({ 0, total_faces });
+
+    // Coalesce shape records with local segment indices
+    struct DirectShapeRec final {
+        ShapeRecord rec{};
+        size_t      local_seg{};
+    };
+    std::vector<DirectShapeRec> shape_records;
+    shape_records.reserve(total_shapes + 2);
+    shape_records.push_back(DirectShapeRec{ ShapeRecord{}, 0 });
+    for (size_t i = 0; i < num_chunks; ++i) {
+        chunks[i].cursors.assign(chunks[i].shapes.size() + 1, DirectShapeCursor{});
+        for (size_t k = 0; k < chunks[i].shapes.size(); ++k) {
+            DirectShapeRec drec{ std::move(chunks[i].shapes[k]), k + 1 };
+            drec.rec.chunk_index = i;
+            shape_records.push_back(std::move(drec));
+        }
+    }
+    {
+        DirectShapeRec sentinel{};
+        sentinel.rec.mesh.index_buffer_start    = chunks.back().mesh_idx_count;
+        sentinel.rec.mesh.face_buffer_start     = chunks.back().face_count;
+        sentinel.rec.lines.index_buffer_start   = chunks.back().line_idx_count;
+        sentinel.rec.lines.segment_buffer_start = chunks.back().line_seg_count;
+        sentinel.rec.points.index_buffer_start  = chunks.back().point_idx_count;
+        sentinel.rec.chunk_index                = num_chunks - 1;
+        shape_records.push_back(std::move(sentinel));
+    }
+
+    // Allocate final Shapes and populate per-chunk direct write cursors
+    shapes.reserve(shape_records.size());
+    for (size_t i = 0; i + 1 < shape_records.size(); ++i) {
+        auto&       shape     = shape_records[i].rec;
+        const auto& next      = shape_records[i + 1].rec;
+        const size_t start_sg = shape_records[i].local_seg;
+
+        ShapeInfo shape_info{};
+        for (size_t j = shape.chunk_index; j <= next.chunk_index; ++j) {
+            if (shape.chunk_index == next.chunk_index) {
+                shape_info.mesh.index_array_size   = next.mesh.index_buffer_start - shape.mesh.index_buffer_start;
+                shape_info.mesh.faces_array_size   = next.mesh.face_buffer_start - shape.mesh.face_buffer_start;
+                shape_info.line.index_array_size   = next.lines.index_buffer_start - shape.lines.index_buffer_start;
+                shape_info.line.segment_array_size = next.lines.segment_buffer_start - shape.lines.segment_buffer_start;
+                shape_info.point.index_array_size  = next.points.index_buffer_start - shape.points.index_buffer_start;
+            } else if (j == shape.chunk_index) {
+                shape_info.mesh.index_array_size   = chunks[j].mesh_idx_count - shape.mesh.index_buffer_start;
+                shape_info.mesh.faces_array_size   = chunks[j].face_count - shape.mesh.face_buffer_start;
+                shape_info.line.index_array_size   = chunks[j].line_idx_count - shape.lines.index_buffer_start;
+                shape_info.line.segment_array_size = chunks[j].line_seg_count - shape.lines.segment_buffer_start;
+                shape_info.point.index_array_size  = chunks[j].point_idx_count - shape.points.index_buffer_start;
+            } else if (j == next.chunk_index) {
+                shape_info.mesh.index_array_size += next.mesh.index_buffer_start;
+                shape_info.mesh.faces_array_size += next.mesh.face_buffer_start;
+                shape_info.line.index_array_size += next.lines.index_buffer_start;
+                shape_info.line.segment_array_size += next.lines.segment_buffer_start;
+                shape_info.point.index_array_size += next.points.index_buffer_start;
+            } else {
+                shape_info.mesh.index_array_size += chunks[j].mesh_idx_count;
+                shape_info.mesh.faces_array_size += chunks[j].face_count;
+                shape_info.line.index_array_size += chunks[j].line_idx_count;
+                shape_info.line.segment_array_size += chunks[j].line_seg_count;
+                shape_info.point.index_array_size += chunks[j].point_idx_count;
+            }
+        }
+
+        if (!shape_info.mesh.index_array_size && !shape_info.line.index_array_size &&
+            !shape_info.point.index_array_size) {
+            continue;
+        }
+
+        const size_t num_indices       = shape_info.mesh.index_array_size;
+        const size_t num_faces         = shape_info.mesh.faces_array_size;
+        const size_t num_material_ids  = context->material.library ? num_faces : 0;
+        const size_t num_smoothing_ids = num_faces;
+
+        shapes.push_back(Shape{
+            std::move(shape.name),
+            Mesh{ AllocateFastArray<Index>(num_indices),
+                  AllocateFastArray<uint8_t>(num_faces),
+                  AllocateFastArray<int32_t>(num_material_ids),
+                  AllocateFastArray<uint32_t>(num_smoothing_ids) },
+            Lines{ AllocateFastArray<Index>(shape_info.line.index_array_size),
+                   AllocateFastArray<int32_t>(shape_info.line.segment_array_size) },
+            Points{ AllocateFastArray<Index>(shape_info.point.index_array_size) } });
+
+        auto&    dst_shape   = shapes.back();
+        Index*   mesh_idx_p  = dst_shape.mesh.indices.data();
+        uint8_t* face_p      = dst_shape.mesh.num_face_vertices.data();
+        int32_t* mat_p       = dst_shape.mesh.material_ids.data();
+        uint32_t* sm_p       = dst_shape.mesh.smoothing_group_ids.data();
+        Index*   line_idx_p  = dst_shape.lines.indices.data();
+        int32_t* line_seg_p  = dst_shape.lines.num_line_vertices.data();
+        Index*   point_idx_p = dst_shape.points.indices.data();
+
+        for (size_t j = shape.chunk_index; j <= next.chunk_index; ++j) {
+            size_t mi_sz = chunks[j].mesh_idx_count;
+            size_t mf_sz = chunks[j].face_count;
+            size_t li_sz = chunks[j].line_idx_count;
+            size_t ls_sz = chunks[j].line_seg_count;
+            size_t pi_sz = chunks[j].point_idx_count;
+            size_t mf_st = 0;
+
+            if (shape.chunk_index == next.chunk_index) {
+                mi_sz = next.mesh.index_buffer_start - shape.mesh.index_buffer_start;
+                mf_sz = next.mesh.face_buffer_start - shape.mesh.face_buffer_start;
+                mf_st = shape.mesh.face_buffer_start;
+                li_sz = next.lines.index_buffer_start - shape.lines.index_buffer_start;
+                ls_sz = next.lines.segment_buffer_start - shape.lines.segment_buffer_start;
+                pi_sz = next.points.index_buffer_start - shape.points.index_buffer_start;
+            } else if (j == shape.chunk_index) {
+                mi_sz -= shape.mesh.index_buffer_start;
+                mf_sz -= shape.mesh.face_buffer_start;
+                mf_st = shape.mesh.face_buffer_start;
+                li_sz -= shape.lines.index_buffer_start;
+                ls_sz -= shape.lines.segment_buffer_start;
+                pi_sz -= shape.points.index_buffer_start;
+            } else if (j == next.chunk_index) {
+                mi_sz = next.mesh.index_buffer_start;
+                mf_sz = next.mesh.face_buffer_start;
+                li_sz = next.lines.index_buffer_start;
+                ls_sz = next.lines.segment_buffer_start;
+                pi_sz = next.points.index_buffer_start;
+            }
+
+            const size_t seg_idx = (j == shape.chunk_index) ? start_sg : size_t(0);
+            DirectShapeCursor& c = chunks[j].cursors[seg_idx];
+            if (mi_sz > 0) {
+                c.mesh_idx = mesh_idx_p;
+                mesh_idx_p += mi_sz;
+            }
+            if (mf_sz > 0) {
+                c.faces             = face_p;
+                c.mat_ids           = num_material_ids ? mat_p : nullptr;
+                c.smooth_ids        = sm_p;
+                c.face_count        = mf_sz;
+                c.global_face_start = chunks[j].face_off + mf_st;
+                face_p += mf_sz;
+                if (num_material_ids) {
+                    mat_p += mf_sz;
+                }
+                sm_p += mf_sz;
+            }
+            if (li_sz > 0) {
+                c.line_idx = line_idx_p;
+                line_idx_p += li_sz;
+            }
+            if (ls_sz > 0) {
+                c.line_seg = line_seg_p;
+                line_seg_p += ls_sz;
+            }
+            if (pi_sz > 0) {
+                c.point_idx = point_idx_p;
+                point_idx_p += pi_sz;
+            }
+        }
+    }
+
+    // Allocate final Attributes ONCE at exact size
+    attributes = Attributes{ AllocateFastArray<float>(total_pos * 3),
+                             AllocateFastArray<float>(total_vt * 2),
+                             AllocateFastArray<float>(total_vn * 3),
+                             AllocateFastArray<float>(global_has_colors ? total_pos * 3 : 0) };
+
+    // Release workers into Pass 2
+    if (!threads.empty()) {
+        {
+            std::lock_guard lk(phase_mtx);
+            phase_cmd = 1;
+        }
+        phase_cv.notify_all();
+    }
+
+    run_pass2();
+
+    for (auto& th : threads) {
+        th.join();
+    }
+
+    // Check Pass 2 errors -> fallback to 1-pass for exact error code & line number
+    for (const auto& ch : chunks) {
+        if (RAPIDOBJ_UNLIKELY(ch.has_error)) {
+            return false;
+        }
+    }
+
+    *out_result =
+        Result{ std::move(attributes), std::move(shapes), std::move(parsed_materials.materials), Error{} };
+    return true;
+}
+
 inline Result ParseFile(const std::filesystem::path& filepath, const MaterialLibrary& material_library)
 {
     if (filepath.empty()) {
@@ -7178,11 +9900,89 @@ inline Result ParseFile(const std::filesystem::path& filepath, const MaterialLib
         return Result{ Attributes{}, Shapes{}, Materials{}, Error{ rapidobj_errc::InternalError } };
     }
 
+    const size_t file_size = file.size();
+
+    // Small-file direct fast path: single read into stack or compact heap buffer (or mmap on Windows)
+    if (file_size <= kSingleThreadCutoff) {
+        Result fast_result{};
+        if (file_size == 0) {
+            return fast_result;
+        }
+        if (file_size <= 64_KiB) {
+            char stack_buf[64_KiB];
+            if (sys::ReadWholeFile(file, stack_buf, file_size)) {
+                if (TryParseBufferTwoPass(stack_buf, file_size, nullptr, false, context.get(), &fast_result)) {
+                    return fast_result;
+                }
+            } else {
+                sys::MappedFile mapped(file);
+                if (mapped && TryParseBufferTwoPass(mapped.data(), mapped.size(), nullptr, false, context.get(), &fast_result)) {
+                    return fast_result;
+                }
+            }
+        } else {
+            auto heap_buf = std::unique_ptr<char[]>(new char[file_size]);
+            if (sys::ReadWholeFile(file, heap_buf.get(), file_size)) {
+                if (TryParseBufferTwoPass(heap_buf.get(), file_size, nullptr, false, context.get(), &fast_result)) {
+                    return fast_result;
+                }
+            } else {
+                sys::MappedFile mapped(file);
+                if (mapped && TryParseBufferTwoPass(mapped.data(), mapped.size(), nullptr, false, context.get(), &fast_result)) {
+                    return fast_result;
+                }
+            }
+        }
+    } else {
+        // Medium & Huge files: zero-copy mmap + adaptive two-pass direct-to-Result
+        const size_t avail_ram   = QueryAvailableMemoryBytes();
+        const bool   low_ram     = file_size >= (avail_ram / 4);
+        const bool   use_twopass = file_size < (avail_ram / 2);
+
+        if (use_twopass) {
+#if defined(_WIN32)
+            if (file_size >= 16_MiB) {
+                HANDLE hMapping = CreateFileMappingA(file.handle(), nullptr, PAGE_READONLY, 0, 0, nullptr);
+                if (hMapping != nullptr) {
+                    Result fast_result{};
+                    bool   ok =
+                        TryParseBufferTwoPass(nullptr, file_size, nullptr, low_ram, context.get(), &fast_result, hMapping);
+                    CloseHandle(hMapping);
+                    if (ok) {
+                        return fast_result;
+                    }
+                }
+            } else {
+                sys::MappedFile mapped(file);
+                if (mapped) {
+                    Result fast_result{};
+                    if (TryParseBufferTwoPass(
+                            mapped.data(), mapped.size(), &mapped, low_ram, context.get(), &fast_result)) {
+                        return fast_result;
+                    }
+                }
+            }
+#else
+            sys::MappedFile mapped(file);
+            if (mapped) {
+                Result fast_result{};
+                if (TryParseBufferTwoPass(mapped.data(), mapped.size(), &mapped, low_ram, context.get(), &fast_result)) {
+                    return fast_result;
+                }
+            }
+#endif
+        }
+    }
+
+    // Fallback / ultra-low-RAM single-pass streaming path (also guarantees exact error diagnostics)
+    context->material.library_name.clear();
+    context->material.parse_result = {};
+
     auto chunks = std::vector<Chunk>();
 
     auto t1 = std::chrono::steady_clock::now();
 
-    if (file.size() <= kSingleThreadCutoff) {
+    if (file_size <= kSingleThreadCutoff) {
         ParseFileSequential(&file, &chunks, context);
     } else {
         ParseFileParallel(&file, &chunks, context);
@@ -7218,8 +10018,9 @@ inline Result ParseFile(const std::filesystem::path& filepath, const MaterialLib
         memory += SizeInBytes(chunk);
     }
 
-    // Free memory in a different thread
-    if (memory > kMemoryRecyclingSize) {
+    // Free memory in a different thread only when ample RAM is available
+    const size_t avail_ram = QueryAvailableMemoryBytes();
+    if (memory > kMemoryRecyclingSize && memory < (avail_ram / 4)) {
         auto recycle = std::thread([](std::vector<Chunk>&&) {}, std::move(chunks));
         recycle.detach();
     }
@@ -7327,16 +10128,52 @@ inline auto CalculatePolygonArea(float* x, float* y, size_t size) noexcept
     auto area = 0.0f;
 
     for (size_t i = 1; i != size; ++i) {
-        auto avg_height = (y[i - 1] + y[i]) / 2;
+        auto sum_height = y[i - 1] + y[i];
         auto width      = x[i] - x[i - 1];
-        area += width * avg_height;
+        area += width * sum_height;
     }
 
-    auto avg_height = (y[0] + y[size - 1]) / 2;
+    auto sum_height = y[0] + y[size - 1];
     auto width      = x[0] - x[size - 1];
-    area += width * avg_height;
+    area += width * sum_height;
 
-    return std::abs(area);
+    return std::abs(area) * 0.5f;
+}
+
+inline bool IsAllTrianglesFast(const uint8_t* data, size_t size) noexcept
+{
+    size_t i = 0;
+#if defined(__AVX2__)
+    const __m256i v3 = _mm256_set1_epi8(3);
+    for (; i + 32 <= size; i += 32) {
+        __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i));
+        if (static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v3))) != 0xFFFFFFFFu) {
+            return false;
+        }
+    }
+#elif defined(RAPIDOBJ_HAS_SSE2)
+    const __m128i v3 = _mm_set1_epi8(3);
+    for (; i + 16 <= size; i += 16) {
+        __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(v, v3)) != 0xFFFF) {
+            return false;
+        }
+    }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    const uint8x16_t v3 = vdupq_n_u8(3);
+    for (; i + 16 <= size; i += 16) {
+        uint8x16_t cmp = vceqq_u8(vld1q_u8(data + i), v3);
+        if (vminvq_u8(cmp) != 0xFF) {
+            return false;
+        }
+    }
+#endif
+    for (; i < size; ++i) {
+        if (data[i] != 3) {
+            return false;
+        }
+    }
+    return true;
 }
 
 enum class ProjectionPlane { X, Y, Z };
@@ -7349,85 +10186,95 @@ inline bool TriangulateSingleTask(const Array<float>& positions, const Triangula
     auto& polygon   = complex.front();
     auto  index_map = std::vector<size_t>();
 
+    const bool      has_materials = !src->material_ids.empty();
+    const bool      has_smoothing = !src->smoothing_group_ids.empty();
+    const float*    pos_data      = positions.data();
+    const Index*    src_indices   = src->indices.data();
+    Index*          dst_indices   = dst->indices.data();
+    const uint8_t*  src_nfv       = src->num_face_vertices.data();
+    const int32_t*  src_mats      = has_materials ? src->material_ids.data() : nullptr;
+    int32_t*        dst_mats      = has_materials ? dst->material_ids.data() : nullptr;
+    const uint32_t* src_smooth    = has_smoothing ? src->smoothing_group_ids.data() : nullptr;
+    uint32_t*       dst_smooth    = has_smoothing ? dst->smoothing_group_ids.data() : nullptr;
+
+    const size_t fdst_start = fdst;
+
     for (size_t i = 0; i != size; ++i) {
-        auto num_vertices = src->num_face_vertices[fsrc + i];
-        auto material_id  = src->material_ids[fsrc + i];
-        auto smoothing_id = src->smoothing_group_ids[fsrc + i];
+        const auto     num_vertices = src_nfv[fsrc + i];
+        const int32_t  material_id  = has_materials ? src_mats[fsrc + i] : -1;
+        const uint32_t smoothing_id = has_smoothing ? src_smooth[fsrc + i] : 0;
 
         if (num_vertices == 3) {
-            dst->indices[idst + 0] = src->indices[isrc + 0];
-            dst->indices[idst + 1] = src->indices[isrc + 1];
-            dst->indices[idst + 2] = src->indices[isrc + 2];
+            dst_indices[idst + 0] = src_indices[isrc + 0];
+            dst_indices[idst + 1] = src_indices[isrc + 1];
+            dst_indices[idst + 2] = src_indices[isrc + 2];
 
             isrc += 3;
             idst += 3;
 
-            dst->num_face_vertices[fdst]   = 3;
-            dst->material_ids[fdst]        = material_id;
-            dst->smoothing_group_ids[fdst] = smoothing_id;
+            if (has_materials) {
+                dst_mats[fdst] = material_id;
+            }
+            if (has_smoothing) {
+                dst_smooth[fdst] = smoothing_id;
+            }
 
-            fdst++;
+            ++fdst;
 
         } else if (num_vertices == 4) {
-            const auto& index0 = src->indices[isrc + 0];
-            const auto& index1 = src->indices[isrc + 1];
-            const auto& index2 = src->indices[isrc + 2];
-            const auto& index3 = src->indices[isrc + 3];
+            if (i + 8 < size) {
+                const auto pf_idx = 3 * static_cast<size_t>(src_indices[isrc + 24].position_index);
+                RAPIDOBJ_PREFETCH(pos_data + pf_idx);
+            }
+
+            const auto& index0 = src_indices[isrc + 0];
+            const auto& index1 = src_indices[isrc + 1];
+            const auto& index2 = src_indices[isrc + 2];
+            const auto& index3 = src_indices[isrc + 3];
 
             isrc += 4;
 
             bool d02_is_less{};
             {
-                auto position_index0 = 3 * static_cast<size_t>(index0.position_index);
-                auto position_index1 = 3 * static_cast<size_t>(index1.position_index);
-                auto position_index2 = 3 * static_cast<size_t>(index2.position_index);
-                auto position_index3 = 3 * static_cast<size_t>(index3.position_index);
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+                const float* p0 = pos_data + 3 * static_cast<size_t>(index0.position_index);
+                const float* p1 = pos_data + 3 * static_cast<size_t>(index1.position_index);
+                const float* p2 = pos_data + 3 * static_cast<size_t>(index2.position_index);
+                const float* p3 = pos_data + 3 * static_cast<size_t>(index3.position_index);
 
-                auto pos0_x = positions[position_index0 + 0];
-                auto pos0_y = positions[position_index0 + 1];
-                auto pos0_z = positions[position_index0 + 2];
+                const float e02_x = p0[0] - p2[0];
+                const float e02_y = p0[1] - p2[1];
+                const float e02_z = p0[2] - p2[2];
 
-                auto pos1_x = positions[position_index1 + 0];
-                auto pos1_y = positions[position_index1 + 1];
-                auto pos1_z = positions[position_index1 + 2];
+                const float e13_x = p1[0] - p3[0];
+                const float e13_y = p1[1] - p3[1];
+                const float e13_z = p1[2] - p3[2];
 
-                auto pos2_x = positions[position_index2 + 0];
-                auto pos2_y = positions[position_index2 + 1];
-                auto pos2_z = positions[position_index2 + 2];
-
-                auto pos3_x = positions[position_index3 + 0];
-                auto pos3_y = positions[position_index3 + 1];
-                auto pos3_z = positions[position_index3 + 2];
-
-                auto e02_x = pos0_x - pos2_x;
-                auto e02_y = pos0_y - pos2_y;
-                auto e02_z = pos0_z - pos2_z;
-
-                auto e13_x = pos1_x - pos3_x;
-                auto e13_y = pos1_y - pos3_y;
-                auto e13_z = pos1_z - pos3_z;
-
-                auto d02 = e02_x * e02_x + e02_y * e02_y + e02_z * e02_z;
-                auto d13 = e13_x * e13_x + e13_y * e13_y + e13_z * e13_z;
+                const float d02 = e02_x * e02_x + e02_y * e02_y + e02_z * e02_z;
+                const float d13 = e13_x * e13_x + e13_y * e13_y + e13_z * e13_z;
 
                 d02_is_less = d02 < d13;
             }
 
-            dst->indices[idst + 0] = index0;
-            dst->indices[idst + 1] = index1;
-            dst->indices[idst + 2] = d02_is_less ? index2 : index3;
-            dst->indices[idst + 3] = d02_is_less ? index0 : index1;
-            dst->indices[idst + 4] = index2;
-            dst->indices[idst + 5] = index3;
+            dst_indices[idst + 0] = index0;
+            dst_indices[idst + 1] = index1;
+            dst_indices[idst + 2] = d02_is_less ? index2 : index3;
+            dst_indices[idst + 3] = d02_is_less ? index0 : index1;
+            dst_indices[idst + 4] = index2;
+            dst_indices[idst + 5] = index3;
 
             idst += 6;
 
-            dst->num_face_vertices[fdst + 0]   = 3;
-            dst->num_face_vertices[fdst + 1]   = 3;
-            dst->material_ids[fdst + 0]        = material_id;
-            dst->material_ids[fdst + 1]        = material_id;
-            dst->smoothing_group_ids[fdst + 0] = smoothing_id;
-            dst->smoothing_group_ids[fdst + 1] = smoothing_id;
+            if (has_materials) {
+                dst_mats[fdst + 0] = material_id;
+                dst_mats[fdst + 1] = material_id;
+            }
+            if (has_smoothing) {
+                dst_smooth[fdst + 0] = smoothing_id;
+                dst_smooth[fdst + 1] = smoothing_id;
+            }
 
             fdst += 2;
         } else {
@@ -7439,11 +10286,11 @@ inline bool TriangulateSingleTask(const Array<float>& positions, const Triangula
             index_map.clear();
 
             for (size_t k = 0; k != num_vertices; ++k) {
-                auto position_index = 3 * static_cast<size_t>(src->indices[isrc + k].position_index);
+                auto position_index = 3 * static_cast<size_t>(src_indices[isrc + k].position_index);
                 index_map.push_back(isrc + k);
-                xs[k] = positions[position_index + 0];
-                ys[k] = positions[position_index + 1];
-                zs[k] = positions[position_index + 2];
+                xs[k] = pos_data[position_index + 0];
+                ys[k] = pos_data[position_index + 1];
+                zs[k] = pos_data[position_index + 2];
             }
 
             isrc += num_vertices;
@@ -7489,21 +10336,26 @@ inline bool TriangulateSingleTask(const Array<float>& positions, const Triangula
             }
 
             for (size_t k = 0; k != result.size(); ++k) {
-                dst->indices[idst + k] = src->indices[index_map[result[k]]];
+                dst_indices[idst + k] = src_indices[index_map[result[k]]];
             }
 
             idst += result.size();
 
             auto num_triangles = result.size() / 3;
 
-            for (size_t k = 0; k != num_triangles; ++k) {
-                dst->num_face_vertices[fdst + k]   = 3;
-                dst->material_ids[fdst + k]        = material_id;
-                dst->smoothing_group_ids[fdst + k] = smoothing_id;
+            if (has_materials) {
+                std::fill_n(dst_mats + fdst, num_triangles, material_id);
+            }
+            if (has_smoothing) {
+                std::fill_n(dst_smooth + fdst, num_triangles, smoothing_id);
             }
 
             fdst += num_triangles;
         }
+    }
+
+    if (fdst > fdst_start) {
+        std::memset(dst->num_face_vertices.data() + fdst_start, 3, fdst - fdst_start);
     }
     return true;
 }
@@ -7511,39 +10363,37 @@ inline bool TriangulateSingleTask(const Array<float>& positions, const Triangula
 inline bool
 TriangulateTasksParallel(size_t concurrency, const Array<float>& positions, const std::vector<TriangulateTask>& tasks)
 {
-    auto task_index  = std::atomic_size_t{ 0 };
-    auto num_threads = std::atomic_size_t{ concurrency };
-    auto completed   = std::promise<void>();
-    auto success     = std::atomic_bool{ true };
+    auto task_index = std::atomic_size_t{ 0 };
+    auto success    = std::atomic_bool{ true };
 
     auto func = [&]() {
-        auto fetched_index = std::atomic_fetch_add(&task_index, size_t(1));
-
-        while (fetched_index < tasks.size()) {
-            if (false == TriangulateSingleTask(positions, tasks[fetched_index])) {
-                success = false;
+        while (true) {
+            auto fetched_index = task_index.fetch_add(1, std::memory_order_relaxed);
+            if (fetched_index >= tasks.size()) {
                 break;
             }
-            fetched_index = std::atomic_fetch_add(&task_index, size_t(1));
-        }
-
-        if (1 == std::atomic_fetch_sub(&num_threads, size_t(1))) {
-            completed.set_value();
+            if (!TriangulateSingleTask(positions, tasks[fetched_index])) {
+                success.store(false, std::memory_order_relaxed);
+                task_index.store(tasks.size(), std::memory_order_relaxed);
+                break;
+            }
         }
     };
 
     auto threads = std::vector<std::thread>();
-    threads.reserve(concurrency);
+    threads.reserve(concurrency > 0 ? concurrency - 1 : 0);
 
-    for (size_t i = 0; i != concurrency; ++i) {
+    for (size_t i = 1; i < concurrency; ++i) {
         threads.emplace_back(func);
-        threads.back().detach();
     }
 
-    // wait for triangulation to finish
-    completed.get_future().wait();
+    func();
 
-    return success;
+    for (auto& t : threads) {
+        t.join();
+    }
+
+    return success.load(std::memory_order_relaxed);
 }
 
 inline bool TriangulateTasksSequential(const Array<float>& positions, const std::vector<TriangulateTask>& tasks)
@@ -7567,6 +10417,11 @@ inline bool Triangulate(Result& result)
 
     for (size_t i = 0; i != result.shapes.size(); ++i) {
         const auto& mesh = result.shapes[i].mesh;
+
+        if (mesh.num_face_vertices.empty() ||
+            IsAllTrianglesFast(mesh.num_face_vertices.data(), mesh.num_face_vertices.size())) {
+            continue;
+        }
 
         mesh_tasks.clear();
 
@@ -7623,10 +10478,10 @@ inline bool Triangulate(Result& result)
             mesh_tasks.emplace_back(&mesh, nullptr, cost, isrc_begin, idst_begin, fsrc_begin, fdst_begin, size);
         }
 
-        meshes[i].indices             = Array<Index>(3 * triangle_sum);
-        meshes[i].num_face_vertices   = Array<uint8_t>(triangle_sum);
-        meshes[i].material_ids        = Array<int32_t>(triangle_sum);
-        meshes[i].smoothing_group_ids = Array<uint32_t>(triangle_sum);
+        meshes[i].indices             = AllocateFastArray<Index>(3 * triangle_sum);
+        meshes[i].num_face_vertices   = AllocateFastArray<uint8_t>(triangle_sum);
+        meshes[i].material_ids        = AllocateFastArray<int32_t>(mesh.material_ids.empty() ? 0 : triangle_sum);
+        meshes[i].smoothing_group_ids = AllocateFastArray<uint32_t>(mesh.smoothing_group_ids.empty() ? 0 : triangle_sum);
 
         for (auto& task : mesh_tasks) {
             task.dst = &meshes[i];
@@ -7640,8 +10495,14 @@ inline bool Triangulate(Result& result)
         return true;
     }
 
-    auto hardware_threads = static_cast<size_t>(std::thread::hardware_concurrency());
-    auto concurrency      = std::min(hardware_threads, tasks.size());
+    size_t total_cost = 0;
+    for (const auto& task : tasks) {
+        total_cost += task.cost;
+    }
+
+    auto hardware_threads = GetHardwareConcurrency();
+    auto cost_threads     = std::max<size_t>(1, total_cost / (kTriangulateSubdivideCost / 2));
+    auto concurrency      = std::min({ hardware_threads, tasks.size(), cost_threads });
     bool success          = true;
 
     if (concurrency > 1) {
@@ -7670,10 +10531,13 @@ inline bool Triangulate(Result& result)
         memory += SizeInBytes(old_mesh);
     }
 
-    // Free memory in a different thread
+    // Free memory in a different thread only when ample RAM is available
     if (memory > kMemoryRecyclingSize) {
-        auto recycle = std::thread([](std::vector<Mesh>&&) {}, std::move(old_meshes));
-        recycle.detach();
+        const size_t avail_ram = QueryAvailableMemoryBytes();
+        if (memory < (avail_ram / 4)) {
+            auto recycle = std::thread([](std::vector<Mesh>&&) {}, std::move(old_meshes));
+            recycle.detach();
+        }
     }
 
     return success;
